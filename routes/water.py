@@ -3,6 +3,8 @@ from flask import Blueprint, jsonify, request
 from services.ntfy_service import send_notification
 from services.tuya_service import turn_off, turn_on
 
+from config import PASSWORD
+
 water_bp = Blueprint("water", __name__)
 
 
@@ -11,6 +13,10 @@ def water_event():
     data = request.get_json()
 
     event = data.get("event")
+    password = data.get("password")
+
+    if password != PASSWORD:
+        return jsonify({"error": "Unauthorized"}), 401
 
     if event == "water_started":
         send_notification("💧 Water detected.")
