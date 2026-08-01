@@ -2,7 +2,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 
-// Declare the struct at the top so Arduino's auto-generated function prototypes recognize it
+// Declare struct at top to avoid Arduino pre-compiler errors
 struct Header {
   const char* key;
   const char* value;
@@ -17,14 +17,21 @@ const char* DEBUG_NTFY_URL= "***REMOVED***";
 
 #define FLOW_PIN 4
 
+// YF-S201 Sensor Calibration Constant
+const float PULSES_PER_LITER = 450.0; 
+
 // Retry Configuration
-const int MAX_RETRIES     = 3;      // Number of attempts per HTTP POST
-const int RETRY_DELAY_MS  = 1000;   // Delay between retries in milliseconds
+const int MAX_RETRIES     = 3;      
+const int RETRY_DELAY_MS  = 1000;   
 
 volatile unsigned long pulseCount = 0;
 
 bool waterFlowing = false;
 unsigned long lastCheck = 0;
+
+// Session Tracking Variables
+unsigned long sessionTotalPulses = 0;
+unsigned long sessionStartTime = 0;
 
 const int MIN_PULSES = 5;
 const int REQUIRED_FLOW_SECONDS = 10;
@@ -70,7 +77,6 @@ bool postWithRetry(const char* url, const String& payload, const Header headers[
     int httpCode = http.POST(payload);
     Serial.printf("POST to %s | Attempt %d | Code: %d\n", url, attempt, httpCode);
 
-    // Consider HTTP 2xx status codes as successful
     if (httpCode >= 200 && httpCode < 300) {
       Serial.println("Response: " + http.getString());
       success = true;
@@ -111,24 +117,6 @@ void sendNtfyNotification(const String& message) {
   }
 }
 
-void sendWaterStopEvent() {
-  Header headers[] = {
-    {"Content-Type", "application/json"}
-  };
-
-  String body = R"({
-    "event":"water_stopped",
-    "password":"***REMOVED***"
-  })";
-
-  Serial.println("Sending API request (Water Stopped)...");
-  debugLog("Sending API request (Water Stopped)...");
-
-  if (!postWithRetry(API_URL, body, headers, 1)) {
-    debugLog("API failure on water_stopped event after retries");
-  }
-}
-
 void sendWaterStartEvent() {
   Header headers[] = {
     {"Content-Type", "application/json"}
@@ -144,6 +132,27 @@ void sendWaterStartEvent() {
 
   if (!postWithRetry(API_URL, body, headers, 1)) {
     debugLog("API failure on water_started event after retries");
+  }
+}
+
+void sendWaterStopEvent(float totalLiters, unsigned long durationSeconds) {
+  Header headers[] = {
+    {"Content-Type", "application/json"}
+  };
+
+  // Includes total volume (Liters) and session duration in the payload
+  String body = "{\n"
+                "  \"event\": \"water_stopped\",\n"
+                "  \"password\": \"***REMOVED***\",\n"
+                "  \"total_liters\": " + String(totalLiters, 2) + ",\n"
+                "  \"duration_seconds\": " + String(durationSeconds) + "\n"
+                "}";
+
+  Serial.println("Sending API request (Water Stopped)...");
+  debugLog("Sending API request (Water Stopped)...");
+
+  if (!postWithRetry(API_URL, body, headers, 1)) {
+    debugLog("API failure on water_stopped event after retries");
   }
 }
 
@@ -190,6 +199,11 @@ void loop() {
     Serial.print("Pulses/sec: ");
     Serial.println(pulses);
 
+    // Accumulate total session pulses when water is actively flowing
+    if (waterFlowing) {
+      sessionTotalPulses += pulses;
+    }
+
     if (pulses >= MIN_PULSES) {
       flowDetectedCount++;
       noFlowCount = 0;
@@ -210,8 +224,13 @@ void loop() {
       }
     }
 
+    // --- WATER START EVENT ---
     if (!waterFlowing && flowDetectedCount >= REQUIRED_FLOW_SECONDS) {
       waterFlowing = true;
+      sessionStartTime = millis();
+      
+      // Account for initial pulses accumulated during verification window
+      sessionTotalPulses = flowDetectedCount * MIN_PULSES;
 
       Serial.println("==================================");
       Serial.println("Water started!");
@@ -223,18 +242,33 @@ void loop() {
       sendWaterStartEvent();
       sendNtfyNotification("🚰 Water supply has started");
 
+    // --- WATER STOP EVENT ---
     } else if (waterFlowing && noFlowCount >= REQUIRED_NO_FLOW_SECONDS) {
       waterFlowing = false;
 
+      // Calculate session metrics
+      unsigned long durationSeconds = (millis() - sessionStartTime) / 1000;
+      float totalLiters = sessionTotalPulses / PULSES_PER_LITER;
+      float avgLpm = durationSeconds > 0 ? (totalLiters / durationSeconds) * 60.0 : 0.0;
+
       Serial.println("==================================");
       Serial.println("Water stopped!");
+      Serial.printf("Duration: %lu sec | Total Volume: %.2f L | Avg Rate: %.2f L/min\n", durationSeconds, totalLiters, avgLpm);
       Serial.println("==================================");
 
       debugLog("Stop confirmed");
       debugLog("Water stopped!");
 
-      sendWaterStopEvent();
-      sendNtfyNotification("kn Water supply has stopped");
+      // Send API event with session volume data
+      sendWaterStopEvent(totalLiters, durationSeconds);
+
+      // Build notification summary string
+      String summaryMsg = "🚱 Water supply has stopped\n"
+                          "⏱️ Duration: " + String(durationSeconds) + " sec\n"
+                          "💧 Total Volume: " + String(totalLiters, 2) + " L\n"
+                          "📊 Avg Rate: " + String(avgLpm, 1) + " L/min";
+
+      sendNtfyNotification(summaryMsg);
     }
   }
 }
