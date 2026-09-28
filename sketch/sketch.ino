@@ -36,11 +36,22 @@ public:
   }
   size_t write(const uint8_t* buf, size_t len) override {
     Serial.write(buf, len);
-    if (telnetClient && telnetClient.connected()) {
-      telnetClient.write(buf, len);
+    if (!(telnetClient && telnetClient.connected())) return len;
+
+    // Telnet clients expect \r\n line endings; add \r where missing
+    uint8_t out[128];
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+      if (buf[i] == '\n' && lastByte != '\r') out[n++] = '\r';
+      out[n++] = buf[i];
+      lastByte = buf[i];
+      if (n >= sizeof(out) - 2) { telnetClient.write(out, n); n = 0; }
     }
+    if (n) telnetClient.write(out, n);
     return len;
   }
+private:
+  uint8_t lastByte = 0;
 };
 ConsoleOut Console;
 
@@ -49,7 +60,7 @@ ConsoleOut Console;
 // ------------------------------------------------------------
 
 // Bump this on every release so the boot message confirms the update
-const char* FW_VERSION   = "1.2.0";
+const char* FW_VERSION   = "1.2.1";
 const char* OTA_HOSTNAME = "water-monitor";  // shows as a network port in the IDE
 
 #define FLOW_PIN 4
