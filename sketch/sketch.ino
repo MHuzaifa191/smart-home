@@ -2,6 +2,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <esp_system.h>
+#include <ArduinoOTA.h>
 #include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL
 
 // Types declared at the top to avoid Arduino pre-compiler prototype errors
@@ -20,8 +21,36 @@ struct OutMsg {
 };
 
 // ------------------------------------------------------------
+// Live logs: everything printed goes to USB Serial AND to a
+// connected Telnet client (port 23) on the local network.
+// ------------------------------------------------------------
+
+const uint16_t TELNET_PORT = 23;
+WiFiServer telnetServer(TELNET_PORT);
+WiFiClient telnetClient;
+
+class ConsoleOut : public Print {
+public:
+  size_t write(uint8_t c) override {
+    return write(&c, 1);
+  }
+  size_t write(const uint8_t* buf, size_t len) override {
+    Serial.write(buf, len);
+    if (telnetClient && telnetClient.connected()) {
+      telnetClient.write(buf, len);
+    }
+    return len;
+  }
+};
+ConsoleOut Console;
+
+// ------------------------------------------------------------
 // Configuration
 // ------------------------------------------------------------
+
+// Bump this on every release so the boot message confirms the update
+const char* FW_VERSION   = "1.2.0";
+const char* OTA_HOSTNAME = "water-monitor";  // shows as a network port in the IDE
 
 #define FLOW_PIN 4
 
@@ -85,6 +114,8 @@ unsigned long lastCheck = 0;
 // Wi-Fi
 bool wifiWasConnected = false;
 bool bootAnnounced    = false;
+bool otaStarted       = false;
+bool telnetStarted    = false;
 unsigned long lastWiFiAttemptTime = 0;
 unsigned long wifiLostTime        = 0;
 
@@ -208,7 +239,7 @@ SendResult sendOnce(MsgKind kind, const String& body) {
   http.setTimeout(HTTP_TIMEOUT_MS);
 
   if (!http.begin(client, url)) {
-    Serial.println("[HTTP] Failed to initialize connection.");
+    Console.println("[HTTP] Failed to initialize connection.");
     return SEND_RETRY;
   }
 
@@ -217,13 +248,13 @@ SendResult sendOnce(MsgKind kind, const String& body) {
   }
 
   int code = http.POST(body);
-  Serial.printf("[HTTP] POST %s | Code: %d\n", url, code);
+  Console.printf("[HTTP] POST %s | Code: %d\n", url, code);
 
   if (code > 0) {
-    Serial.println(http.getString());
+    Console.println(http.getString());
   } else {
-    Serial.print("[HTTP] Network error: ");
-    Serial.println(http.errorToString(code));
+    Console.print("[HTTP] Network error: ");
+    Console.println(http.errorToString(code));
   }
   http.end();
 
@@ -231,7 +262,7 @@ SendResult sendOnce(MsgKind kind, const String& body) {
 
   // Don't retry permanent client errors
   if (code >= 400 && code < 500 && code != 408 && code != 429) {
-    Serial.println("[HTTP] Permanent client error. Not retrying.");
+    Console.println("[HTTP] Permanent client error. Not retrying.");
     return SEND_DROP;
   }
   return SEND_RETRY;
@@ -252,7 +283,7 @@ void enqueueDebug(const String& message) {
 }
 
 void debugLog(const String& message) {
-  Serial.println(message);
+  Console.println(message);
   enqueueDebug(message);
 }
 
@@ -269,7 +300,7 @@ void processDebugQueue() {
   lastDebugSend = millis();
 
   if (sendOnce(MSG_DEBUG, message) != SEND_OK) {
-    Serial.println("[Debug] Failed to send debug notification (dropped).");
+    Console.println("[Debug] Failed to send debug notification (dropped).");
   }
 }
 
@@ -298,7 +329,7 @@ void logProgress(const char* label, int count, int required, int step,
 
 void enqueueImportant(MsgKind kind, const String& body) {
   if (outCount == OUTBOX_SIZE) {
-    Serial.println("[Outbox] Full, dropping oldest message.");
+    Console.println("[Outbox] Full, dropping oldest message.");
     outbox[outHead].body = "";
     outHead = (outHead + 1) % OUTBOX_SIZE;
     outCount--;
@@ -321,7 +352,7 @@ void processOutbox() {
   SendResult result = sendOnce(msg.kind, msg.body);
 
   if (result == SEND_RETRY && msg.attempts < OUTBOX_MAX_ATTEMPTS) {
-    Serial.printf("[Outbox] Attempt %u failed, retrying in %lu ms\n",
+    Console.printf("[Outbox] Attempt %u failed, retrying in %lu ms\n",
                   msg.attempts, outboxBackoffMs);
     nextOutboxAttempt = millis() + outboxBackoffMs;
     outboxBackoffMs = (outboxBackoffMs * 2 > OUTBOX_RETRY_MAX_MS)
@@ -345,6 +376,66 @@ void processOutbox() {
 }
 
 // ------------------------------------------------------------
+// Telnet log server
+// ------------------------------------------------------------
+
+void setupTelnet() {
+  telnetServer.begin();
+  telnetServer.setNoDelay(true);
+  telnetStarted = true;
+  Console.printf("[Telnet] Live logs on port %u\n", TELNET_PORT);
+}
+
+void handleTelnet() {
+  if (!telnetStarted) return;
+
+  // Accept a new client (only one at a time; a new one replaces the old)
+  if (telnetServer.hasClient()) {
+    if (telnetClient && telnetClient.connected()) {
+      telnetClient.println("[Telnet] Another client connected. Bye.");
+      telnetClient.stop();
+    }
+    telnetClient = telnetServer.available();
+    telnetClient.printf("=== Water Monitor v%s | uptime %s | %s ===\n",
+                        FW_VERSION,
+                        formatDuration(millis() / 1000).c_str(),
+                        waterFlowing ? "WATER FLOWING" : "idle");
+  }
+
+  // Discard anything the client sends (telnet negotiation bytes, keypresses)
+  while (telnetClient && telnetClient.available()) {
+    telnetClient.read();
+  }
+}
+
+// ------------------------------------------------------------
+// OTA (local network, from Arduino IDE / PlatformIO)
+// ------------------------------------------------------------
+
+void setupOTA() {
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+
+  ArduinoOTA.onStart([]() {
+    Console.println("[OTA] Update starting...");
+  });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    Console.printf("[OTA] %u%%\r", done * 100 / total);
+  });
+  ArduinoOTA.onEnd([]() {
+    Console.println("\n[OTA] Update complete, rebooting.");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Console.printf("[OTA] Error %u\n", error);
+    debugLog("OTA update failed (error " + String(error) + ")");
+  });
+
+  ArduinoOTA.begin();
+  otaStarted = true;
+  Console.printf("[OTA] Ready as %s.local\n", OTA_HOSTNAME);
+}
+
+// ------------------------------------------------------------
 // Wi-Fi (non-blocking; monitoring runs even while offline)
 // ------------------------------------------------------------
 
@@ -355,7 +446,7 @@ void beginWiFi() {
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   lastWiFiAttemptTime = millis();
-  Serial.println("[WiFi] Connecting...");
+  Console.println("[WiFi] Connecting...");
 }
 
 void checkWiFiConnection() {
@@ -366,13 +457,17 @@ void checkWiFiConnection() {
     if (!wifiWasConnected) {
       wifiWasConnected = true;
       String ip = WiFi.localIP().toString();
-      Serial.println("[WiFi] Connected. IP: " + ip);
+      Console.println("[WiFi] Connected. IP: " + ip);
+
+      if (!otaStarted) setupOTA();
+      if (!telnetStarted) setupTelnet();
 
       if (!bootAnnounced) {
         bootAnnounced = true;
         enqueueImportant(MSG_NTFY,
           "🟢 ESP32 Water Monitor Online\n"
           "IP: " + ip + "\n"
+          "Firmware: v" + String(FW_VERSION) + "\n"
           "Reset reason: " + String(resetReasonText()));
       } else {
         debugLog("WiFi back after " + formatDuration((now - wifiLostTime) / 1000));
@@ -385,13 +480,13 @@ void checkWiFiConnection() {
     wifiWasConnected = false;
     wifiLostTime = now;
     lastWiFiAttemptTime = now;
-    Serial.println("[WiFi] Connection lost. Auto-reconnect running...");
+    Console.println("[WiFi] Connection lost. Auto-reconnect running...");
     return;
   }
 
   if (now - lastWiFiAttemptTime >= WIFI_RETRY_INTERVAL_MS) {
     lastWiFiAttemptTime = now;
-    Serial.println("[WiFi] Still disconnected. Nudging reconnect...");
+    Console.println("[WiFi] Still disconnected. Nudging reconnect...");
     WiFi.reconnect();
   }
 }
@@ -453,9 +548,9 @@ void startSession(unsigned long now) {
   resetStartCandidate();
   resetStopCandidate();
 
-  Serial.println("==================================");
-  Serial.println("Water started!");
-  Serial.println("==================================");
+  Console.println("==================================");
+  Console.println("Water started!");
+  Console.println("==================================");
 
   debugLog("Flow confirmed - Water started!");
 
@@ -478,11 +573,11 @@ void endSession() {
   // Average over time water was actually flowing (pauses excluded)
   float avgLpm = activeSeconds > 0 ? (totalLiters / activeSeconds) * 60.0f : 0.0f;
 
-  Serial.println("==================================");
-  Serial.println("Water stopped!");
-  Serial.printf("Duration: %lu sec | Paused: %lu sec (%d) | Volume: %.2f L | Avg: %.2f L/min\n",
+  Console.println("==================================");
+  Console.println("Water stopped!");
+  Console.printf("Duration: %lu sec | Paused: %lu sec (%d) | Volume: %.2f L | Avg: %.2f L/min\n",
                 durationSeconds, pausedSeconds, pauseCount, totalLiters, avgLpm);
-  Serial.println("==================================");
+  Console.println("==================================");
 
   debugLog("Stop confirmed - Water stopped!");
 
@@ -584,8 +679,8 @@ void handleFlowingSample(unsigned long pulses, float rate, int secs,
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("ESP32 booting...");
-  Serial.printf("Reset reason: %s\n", resetReasonText());
+  Console.println("ESP32 booting...");
+  Console.printf("Reset reason: %s\n", resetReasonText());
 
   pinMode(FLOW_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseISR, FALLING);
@@ -620,7 +715,7 @@ void loop() {
     // call) is judged by its real rate and counts for the time it covers.
     float rate = pulses * 1000.0f / elapsed;
 
-    Serial.printf("Pulses: %lu in %lu ms (%.1f/sec)\n", pulses, elapsed, rate);
+    Console.printf("Pulses: %lu in %lu ms (%.1f/sec)\n", pulses, elapsed, rate);
 
     if (waterFlowing) {
       handleFlowingSample(pulses, rate, secs, elapsed, now);
@@ -631,4 +726,11 @@ void loop() {
 
   processOutbox();
   processDebugQueue();
+  handleTelnet();
+
+  // Only accept updates while idle, so a flash + reboot never cuts a
+  // session in half. While water flows, the IDE upload just fails to connect.
+  if (otaStarted && !waterFlowing) {
+    ArduinoOTA.handle();
+  }
 }
