@@ -60,7 +60,7 @@
     .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
     .heartbeat { margin-top: var(--s2); }
     .tag { display: inline-block; font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
-    .banner { margin-top: var(--s3); padding: var(--s3) var(--s4); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 14px; font-weight: 600; }
+    .banner { position: sticky; top: calc(env(safe-area-inset-top) + var(--s2)); z-index: 1; box-shadow: 0 2px 8px rgb(0 0 0 / .15); margin-top: var(--s3); padding: var(--s3) var(--s4); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 14px; font-weight: 600; }
 
     /* "Now" card */
     .now { margin-top: var(--s5); padding: var(--s4) var(--s5); display: flex; align-items: center; gap: var(--s3); }
@@ -145,6 +145,7 @@
   {% set live = online and s.flowing %}
 
   <header>
+    <div data-live="header">
     <div class="top">
       <div class="brand">
         <img src="/icons/icon-192.png" alt="">
@@ -156,7 +157,7 @@
     </div>
     <div class="heartbeat sub">
       {% if last_seen %}
-        Last heartbeat {{ (now - last_seen) | duration }} ago
+        Last heartbeat <span data-since="{{ last_seen }}">{{ (now - last_seen) | duration }}</span> ago
         {% if s.ssid %}
           · {{ 'on' if online else 'was on' }} {{ s.ssid }}
           {% if (s.wifi_rank or 1) > 1 %}<span class="tag">fallback</span>{% endif %}
@@ -165,16 +166,18 @@
         No heartbeat received yet
       {% endif %}
     </div>
-    <div class="banner" id="stale" hidden></div>
+    </div>
   </header>
+  {# Outside the header so it can stick to the top of the screen while scrolling #}
+  <div class="banner" id="stale" role="status" hidden></div>
 
   {# What the water is doing right now #}
-  <section class="card now {{ 'flowing' if live }}" aria-label="Water right now">
+  <section class="card now {{ 'flowing' if live }}" aria-label="Water right now" data-live="now">
     {% if live %}
       <div class="icon pulse" aria-hidden="true">💧</div>
       <div>
         <div class="state">Water flowing</div>
-        <div class="sub">Started {{ (s.session_s or 0) | duration }} ago</div>
+        <div class="sub">Started <span data-since="{{ last_seen - (s.session_s or 0) }}">{{ (s.session_s or 0) | duration }}</span> ago</div>
       </div>
       <div class="live num">{{ '%.1f' % (s.session_liters or 0) }} L<small>so far</small></div>
     {% elif online %}
@@ -196,7 +199,7 @@
 
   {# Headline numbers: each window compared with the one before it #}
   <h2>Water usage</h2>
-  <div class="kpis">
+  <div class="kpis" data-live="kpis">
     {% for t in totals %}
       <div class="kpi">
         <div class="label">Last {{ t.label }}</div>
@@ -224,7 +227,7 @@
     <svg id="chart" role="img" aria-labelledby="chart-caption"></svg>
     <div class="caption sub" id="chart-caption" aria-live="polite">Tap a bar to see that day's total</div>
   </div>
-  <script type="application/json" id="chart-data">{{ chart | tojson }}</script>
+  <script type="application/json" id="chart-data" data-live="chart-data">{{ chart | tojson }}</script>
 
   {% if push_enabled %}
   <h2>Notifications</h2>
@@ -241,6 +244,7 @@
   </div>
   {% endif %}
 
+  <div data-live="sessions">
   <h2 id="sessions">Water sessions{% if session_count %} · {{ session_count }}{% endif %}</h2>
   <div class="card">
     {% for x in sessions %}
@@ -265,6 +269,7 @@
       </nav>
     {% endif %}
   </div>
+  </div>
 
   {% set icons = {'water': '💧', 'pause': '⏸️', 'wifi': '📶', 'boot': '🔄', 'outage': '🔴', 'alert': '⚠️', 'command': '💬', 'error': '❗'} %}
   {% set filters = [('all', 'All'), ('water', 'Water'), ('wifi', 'Wi-Fi'), ('outage', 'Outages'), ('boot', 'Restarts'), ('alert', 'Alerts'), ('error', 'Errors'), ('command', 'Commands')] %}
@@ -274,7 +279,7 @@
       <button class="chip" type="button" data-filter="{{ value }}" aria-pressed="{{ 'true' if value == 'all' else 'false' }}">{{ label }}</button>
     {% endfor %}
   </div>
-  <div class="card" id="activity">
+  <div class="card" id="activity" data-live="activity">
     {% for e in events %}
       <div class="event" data-type="{{ 'water' if e.type == 'pause' else e.type }}">
         <span class="ico" aria-hidden="true">{{ icons.get(e.type, '•') }}</span>
@@ -290,6 +295,7 @@
     <button class="btn more" id="more" type="button" hidden>Show more</button>
   </div>
 
+  <div data-live="device">
   {% if status %}
   <h2>{{ 'Device' if online else 'Device (as of last heartbeat)' }}</h2>
   <div class="card">
@@ -339,7 +345,9 @@
     <div class="row"><span>Firmware</span><span>v{{ s.fw }}</span></div>
   </div>
   {% endif %}
+  </div>
 
+  <div data-live="outages">
   <h2>Outages</h2>
   <div class="card">
     {% for o in outages %}
@@ -354,10 +362,11 @@
       <div class="empty">No outages recorded</div>
     {% endfor %}
   </div>
+  </div>
 </main>
 
 <script>
-  // ---- Times, in the phone's own time zone --------------------------------
+  // ---- Formatting, in the phone's own time zone ----------------------------
   const when = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
   const rel = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
   function relative(seconds) {
@@ -366,22 +375,51 @@
     if (ago < 86400) return rel.format(-Math.round(ago / 3600), "hour");
     return rel.format(-Math.round(ago / 86400), "day");
   }
-  for (const el of document.querySelectorAll("time[data-ts]")) {
-    const ts = Number(el.dataset.ts);
-    el.dateTime = new Date(ts * 1000).toISOString();
-    el.textContent = el.dataset.style === "relative" ? relative(ts) : when.format(new Date(ts * 1000));
+  // Same format as the server's: 45s, 5m 07s, 2h 05m, 1d 03h
+  function duration(seconds) {
+    seconds = Math.max(0, Math.floor(seconds));
+    const two = (n) => String(n).padStart(2, "0");
+    const d = Math.floor(seconds / 86400), h = Math.floor((seconds % 86400) / 3600);
+    const m = Math.floor((seconds % 3600) / 60), s = seconds % 60;
+    if (d) return `${d}d ${two(h)}h`;
+    if (h) return `${h}h ${two(m)}m`;
+    if (m) return `${m}m ${two(s)}s`;
+    return `${s}s`;
+  }
+  function formatTimes() {
+    for (const el of document.querySelectorAll("time[data-ts]")) {
+      const ts = Number(el.dataset.ts);
+      el.dateTime = new Date(ts * 1000).toISOString();
+      el.textContent = el.dataset.style === "relative" ? relative(ts) : when.format(new Date(ts * 1000));
+    }
   }
 
-  // ---- Offline: the service worker served a saved copy ----------------------
-  const rendered = Number(document.body.dataset.rendered);
-  if (Date.now() / 1000 - rendered > 120) {
+  // ---- Counters keep counting between updates ("Last heartbeat 12s ago") ---
+  function tick() {
+    const now = Date.now() / 1000;
+    for (const el of document.querySelectorAll("[data-since]")) el.textContent = duration(now - Number(el.dataset.since));
+    for (const el of document.querySelectorAll('time[data-style="relative"]')) el.textContent = relative(Number(el.dataset.ts));
+    updateBanner();
+  }
+
+  // ---- Banner when the data can't be updated ------------------------------
+  let refreshing = false, failed = false;
+  function updateBanner() {
     const banner = document.getElementById("stale");
-    banner.textContent = "No connection. Showing data saved " + relative(rendered) + ".";
-    banner.hidden = false;
+    const rendered = Number(document.body.dataset.rendered);
+    // Updates normally arrive every 20 s, so older data means we can't get new data
+    if (!refreshing && (failed || Date.now() / 1000 - rendered > 75)) {
+      banner.textContent = (navigator.onLine ? "Can't reach the server." : "No connection.") +
+        " Showing data from " + relative(rendered) + ".";
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
   }
 
   // ---- Daily usage chart (last 14 days) ------------------------------------
-  (function () {
+  let selectedDay = null;  // the tapped bar stays selected across updates
+  function drawChart() {
     const svg = document.getElementById("chart");
     const caption = document.getElementById("chart-caption");
     const sessions = JSON.parse(document.getElementById("chart-data").textContent);
@@ -400,14 +438,14 @@
     const total = days.reduce((a, d) => a + d.liters, 0);
     const W = 28, GAP = 8, H = 130, LABEL = 22;
     const width = days.length * (W + GAP) - GAP;
+    svg.replaceChildren();
     svg.setAttribute("viewBox", `0 0 ${width} ${H + LABEL}`);
     svg.setAttribute("preserveAspectRatio", "none");
     const dayName = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
     const ns = "http://www.w3.org/2000/svg";
-    const defaultCaption = total
+    caption.textContent = total
       ? `${Math.round(total)} L in the last 14 days. Tap a bar to see that day's total.`
       : "No water used in the last 14 days.";
-    caption.textContent = defaultCaption;
 
     days.forEach((d, i) => {
       const x = i * (W + GAP);
@@ -424,10 +462,12 @@
         svg.querySelectorAll(".selected").forEach((b) => b.classList.remove("selected"));
         bar.classList.add("selected");
         caption.textContent = label;
+        selectedDay = d.date.getTime();
       };
       bar.addEventListener("click", select);
       bar.addEventListener("focus", select);
       svg.appendChild(bar);
+      if (selectedDay === d.date.getTime()) select();
 
       const t = document.createElementNS(ns, "text");
       t.setAttribute("x", x + W / 2); t.setAttribute("y", H + 16);
@@ -435,44 +475,94 @@
       t.textContent = d.date.getDate();
       svg.appendChild(t);
     });
-  })();
+  }
 
-  // ---- Activity filter, remembered across the auto-refresh ------------------
-  (function () {
-    const chips = document.querySelectorAll(".chip");
-    const events = [...document.querySelectorAll(".event")];
+  // ---- Activity filter, kept across updates and page changes ---------------
+  const chips = document.querySelectorAll(".chip");
+  const PAGE = 30;
+  let filter = "all", limit = PAGE;
+  try { filter = sessionStorage.getItem("activityFilter") || "all"; } catch (_) {}
+  function applyFilter() {
+    const events = document.querySelectorAll("#activity .event");
     const noMatch = document.getElementById("no-match");
     const more = document.getElementById("more");
-    const PAGE = 30;
-    let filter = "all", limit = PAGE;
-    function apply() {
-      let shown = 0, matching = 0;
-      for (const c of chips) c.setAttribute("aria-pressed", String(c.dataset.filter === filter));
-      for (const e of events) {
-        const match = filter === "all" || e.dataset.type === filter;
-        if (match) matching++;
-        e.hidden = !match || matching > limit;
-        if (!e.hidden) shown++;
-      }
-      noMatch.hidden = matching > 0 || events.length === 0;
-      more.hidden = matching <= limit;
-      more.textContent = `Show more (${matching - limit} older)`;
+    let matching = 0;
+    for (const c of chips) c.setAttribute("aria-pressed", String(c.dataset.filter === filter));
+    for (const e of events) {
+      const match = filter === "all" || e.dataset.type === filter;
+      if (match) matching++;
+      e.hidden = !match || matching > limit;
     }
-    for (const c of chips) c.addEventListener("click", () => {
-      filter = c.dataset.filter; limit = PAGE;
-      try { sessionStorage.setItem("activityFilter", filter); } catch (_) {}
-      apply();
-    });
-    more.addEventListener("click", () => { limit += PAGE; apply(); });
-    try { filter = sessionStorage.getItem("activityFilter") || "all"; } catch (_) {}
-    apply();
-  })();
+    noMatch.hidden = matching > 0 || events.length === 0;
+    more.hidden = matching <= limit;
+    more.textContent = `Show more (${matching - limit} older)`;
+  }
+  for (const c of chips) c.addEventListener("click", () => {
+    filter = c.dataset.filter; limit = PAGE;
+    try { sessionStorage.setItem("activityFilter", filter); } catch (_) {}
+    applyFilter();
+  });
+  // The button is replaced on every update, so listen on the page instead
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("#more")) { limit += PAGE; applyFilter(); }
+  });
 
-  // ---- Refresh every 30 s while at the top and online ----------------------
-  setInterval(() => {
-    if (document.visibilityState === "visible" && navigator.onLine && window.scrollY < 100) location.reload();
-  }, 30000);
+  function render() {
+    formatTimes();
+    drawChart();
+    applyFilter();
+    tick();
+  }
 
+  // ---- Live updates ---------------------------------------------------------
+  // While the app is on screen, fetch the page every 20 s and swap in the
+  // sections marked data-live. Scroll position, the activity filter and the
+  // selected chart bar stay as they are.
+  const REFRESH_MS = 20000;
+  let lastAttempt = Date.now();
+  async function refresh() {
+    if (refreshing || document.visibilityState !== "visible") return;
+    refreshing = true;
+    lastAttempt = Date.now();
+    try {
+      const response = await fetch(location.pathname + location.search, { cache: "no-store", credentials: "same-origin" });
+      if (response.status === 401) { location.reload(); return; }  // signed out: show the sign-in form
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const html = await response.text();
+      const fresh = new DOMParser().parseFromString(html, "text/html");
+      for (const el of fresh.querySelectorAll("[data-live]")) {
+        const current = document.querySelector(`[data-live="${el.dataset.live}"]`);
+        if (current) current.replaceWith(document.importNode(el, true));
+      }
+      document.body.dataset.rendered = fresh.body.dataset.rendered;
+      failed = false;
+      render();
+      // Keep the copy shown when offline up to date as well (same cache as sw.js)
+      if (!location.search && "caches" in window) {
+        caches.open("water-monitor-v1")
+          .then((cache) => cache.put("/status", new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } })))
+          .catch(() => {});
+      }
+    } catch (_) {
+      failed = true;
+    } finally {
+      refreshing = false;
+      updateBanner();
+    }
+  }
+
+  render();
+  setInterval(() => { if (document.visibilityState === "visible") tick(); }, 1000);
+  setInterval(refresh, REFRESH_MS);
+  // Phones pause timers while the app is in the background, so update as
+  // soon as it's back on screen or the connection returns
+  const refreshSoon = () => { if (Date.now() - lastAttempt > 3000) refresh(); };
+  document.addEventListener("visibilitychange", refreshSoon);
+  window.addEventListener("focus", refreshSoon);
+  window.addEventListener("online", refreshSoon);
+  window.addEventListener("pageshow", (e) => { if (e.persisted) refresh(); });
+  // Opened from the offline copy: try for fresh data straight away
+  if (Date.now() / 1000 - Number(document.body.dataset.rendered) > 60) refresh();
   // ---- Installable app + push notifications --------------------------------
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
