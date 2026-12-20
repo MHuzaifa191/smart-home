@@ -3,7 +3,7 @@
 #include <HTTPClient.h>
 #include <esp_system.h>
 #include <ArduinoOTA.h>
-#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL, OTA_PASSWORD
+#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL, NTFY_CMD_URL, OTA_PASSWORD
 
 // Types declared at the top to avoid Arduino pre-compiler prototype errors
 struct Header {
@@ -11,13 +11,19 @@ struct Header {
   const char* value;
 };
 
-enum MsgKind : uint8_t { MSG_API, MSG_NTFY, MSG_ALERT, MSG_DEBUG };
+enum MsgKind : uint8_t { MSG_API, MSG_NTFY, MSG_ALERT, MSG_STATUS, MSG_DEBUG };
 enum SendResult : uint8_t { SEND_OK, SEND_RETRY, SEND_DROP };
 
 struct OutMsg {
   MsgKind  kind;
   String   body;
   uint16_t attempts;
+};
+
+struct LogEntry {
+  const char*   type;  // boot, wifi, pause, alert, command, error
+  String        text;
+  unsigned long atS;   // uptime in seconds when it happened
 };
 
 // ------------------------------------------------------------
@@ -60,7 +66,7 @@ ConsoleOut Console;
 // ------------------------------------------------------------
 
 // Bump this on every release so the boot message confirms the update
-const char* FW_VERSION   = "1.2.3";
+const char* FW_VERSION   = "1.3.0";
 const char* OTA_HOSTNAME = "water-monitor";  // shows as a network port in the IDE
 
 #define FLOW_PIN 4
@@ -115,6 +121,20 @@ const unsigned long OUTBOX_RETRY_MAX_MS = 60000;
 const int           DEBUG_QUEUE_SIZE       = 10;
 const unsigned long DEBUG_SEND_INTERVAL_MS = 3000;
 
+// Heartbeat for the backend's status page. Sent directly, never queued:
+// an old heartbeat is worthless.
+const unsigned long HEARTBEAT_INTERVAL_MS = 60000;
+// Activity log entries waiting to ride along with the next heartbeat
+const int           ACTIVITY_LOG_SIZE     = 20;
+
+// ntfy command topic. ntfy sends a keepalive about every 45 s, so silence
+// for longer than this means the connection is dead.
+const unsigned long CMD_KEEPALIVE_TIMEOUT_MS = 120000;
+const unsigned long CMD_RECONNECT_MS         = 30000;
+// Commands sent while we were offline are older than this and ignored
+const unsigned long CMD_MAX_AGE_SECONDS      = 120;
+const unsigned int  CMD_MAX_LINE             = 1024;
+
 // ------------------------------------------------------------
 // State
 // ------------------------------------------------------------
@@ -133,6 +153,39 @@ unsigned long lastWiFiAttemptTime = 0;
 unsigned long wifiLostTime        = 0;
 // First disconnect reason since the last connect (set from the Wi-Fi event task)
 volatile uint8_t wifiDropReason   = 0;
+// Drop history for heartbeats and status replies
+uint32_t      wifiDropCount  = 0;
+uint8_t       lastDropReason = 0;
+unsigned long lastDropTime   = 0;
+
+// Heartbeat
+bool heartbeatSent = false;
+unsigned long lastHeartbeat = 0;
+
+// Activity log for the status page. Entries stay until a heartbeat
+// carrying them is delivered.
+LogEntry activityLog[ACTIVITY_LOG_SIZE];
+int logHead  = 0;
+int logCount = 0;
+
+// Unique per boot, so the backend can tell a retried event from a new one
+String   bootId;
+uint32_t eventCounter = 0;
+
+// ntfy command listener
+WiFiClientSecure cmdClient;
+String cmdHost;
+String cmdPath;
+bool   cmdConnected = false;
+bool   cmdInBody    = false;  // past the HTTP response headers
+String cmdLine;
+String cmdLastId;             // resume after this message on reconnect
+unsigned long cmdLastActivity = 0;
+unsigned long cmdNextConnect  = 0;
+unsigned long cmdServerTime   = 0;  // ntfy's clock (unix seconds) when we connected
+
+// ntfy action button: tapping "Status" posts "status" to the command topic
+String statusAction;
 
 // Outbox
 OutMsg outbox[OUTBOX_SIZE];
@@ -212,13 +265,75 @@ const char* resetReasonText() {
   }
 }
 
+// 201 -> "201 NO_AP_FOUND"
+String dropReasonText(uint8_t reason) {
+  return String(reason) + " " + WiFi.disconnectReasonName((wifi_err_reason_t)reason);
+}
+
+const char* signalQuality(int rssi) {
+  if (rssi >= -60) return "excellent";
+  if (rssi >= -70) return "good";
+  if (rssi >= -80) return "fair";
+  return "weak";
+}
+
+String jsonEscape(const String& s) {
+  String out;
+  out.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c == '\n')        out += "\\n";
+    else if ((uint8_t)c >= 0x20) out += c;  // drop other control chars
+  }
+  return out;
+}
+
+// Records a notable event for the status page's activity log
+void logActivity(const char* type, const String& text) {
+  if (logCount == ACTIVITY_LOG_SIZE) {
+    logHead = (logHead + 1) % ACTIVITY_LOG_SIZE;  // drop oldest
+    logCount--;
+  }
+  int tail = (logHead + logCount) % ACTIVITY_LOG_SIZE;
+  activityLog[tail] = {type, text, millis() / 1000};
+  logCount++;
+}
+
+// Fields every water event carries: an id for de-duplicating retries and
+// when it happened, in uptime seconds
+String eventMeta() {
+  return ",\"event_id\":\"" + bootId + "-" + String(++eventCounter) + "\"" +
+         ",\"at_uptime_s\":" + String(millis() / 1000);
+}
+
+// Minimal JSON readers for ntfy's flat, one-object-per-line stream
+String jsonString(const String& json, const char* key) {
+  String pattern = String("\"") + key + "\":\"";
+  int i = json.indexOf(pattern);
+  if (i < 0) return "";
+  String out;
+  for (i += pattern.length(); i < (int)json.length() && json[i] != '"'; i++) {
+    if (json[i] == '\\' && i + 1 < (int)json.length()) i++;  // keep the escaped char
+    out += json[i];
+  }
+  return out;
+}
+
+unsigned long jsonNumber(const String& json, const char* key) {
+  String pattern = String("\"") + key + "\":";
+  int i = json.indexOf(pattern);
+  if (i < 0) return 0;
+  return strtoul(json.c_str() + i + pattern.length(), nullptr, 10);
+}
+
 // ------------------------------------------------------------
 // HTTP (single attempt; retries are handled by the outbox)
 // ------------------------------------------------------------
 
 SendResult sendOnce(MsgKind kind, const String& body) {
   const char* url;
-  Header headers[3];
+  Header headers[4];
   size_t n = 0;
 
   switch (kind) {
@@ -231,12 +346,21 @@ SendResult sendOnce(MsgKind kind, const String& body) {
       headers[n++] = {"Title", "Water Supply"};
       headers[n++] = {"Priority", "high"};
       headers[n++] = {"Tags", "droplet"};
+      headers[n++] = {"Actions", statusAction.c_str()};
       break;
     case MSG_ALERT:
       url = NTFY_URL;
       headers[n++] = {"Title", "Water Supply Alert"};
       headers[n++] = {"Priority", "urgent"};
       headers[n++] = {"Tags", "warning"};
+      headers[n++] = {"Actions", statusAction.c_str()};
+      break;
+    case MSG_STATUS:
+      url = NTFY_URL;
+      headers[n++] = {"Title", "Water Monitor Status"};
+      headers[n++] = {"Priority", "low"};
+      headers[n++] = {"Tags", "satellite"};
+      headers[n++] = {"Actions", statusAction.c_str()};
       break;
     default:
       url = DEBUG_NTFY_URL;
@@ -262,7 +386,15 @@ SendResult sendOnce(MsgKind kind, const String& body) {
     http.addHeader(headers[i].key, headers[i].value);
   }
 
-  int code = http.POST(body);
+  // Add our clock at send time, so the backend can date events that
+  // waited in the outbox
+  String payload = body;
+  if (kind == MSG_API && payload.endsWith("}")) {
+    payload.remove(payload.length() - 1);
+    payload += ",\"now_uptime_s\":" + String(millis() / 1000) + "}";
+  }
+
+  int code = http.POST(payload);
   Console.printf("[HTTP] POST %s | Code: %d\n", url, code);
 
   if (code > 0) {
@@ -385,8 +517,10 @@ void processOutbox() {
   nextOutboxAttempt = millis();
 
   if (failed) {
-    debugLog(failedKind == MSG_API ? "API message dropped after retries"
-                                   : "ntfy message dropped after retries");
+    String what = failedKind == MSG_API ? "API message dropped after retries"
+                                        : "ntfy message dropped after retries";
+    debugLog(what);
+    logActivity("error", what);
   }
 }
 
@@ -443,6 +577,7 @@ void setupOTA() {
   ArduinoOTA.onError([](ota_error_t error) {
     Console.printf("[OTA] Error %u\n", error);
     debugLog("OTA update failed (error " + String(error) + ")");
+    logActivity("error", "OTA update failed (error " + String(error) + ")");
   });
 
   ArduinoOTA.begin();
@@ -493,9 +628,13 @@ void checkWiFiConnection() {
           "Firmware: v" + String(FW_VERSION) + "\n"
           "Reset reason: " + String(resetReasonText()));
       } else {
+        wifiDropCount++;
+        lastDropReason = dropReason;
+        lastDropTime   = wifiLostTime;
         debugLog("WiFi back after " + formatDuration((now - wifiLostTime) / 1000) +
-                 " (dropped: " + String(dropReason) + " " +
-                 WiFi.disconnectReasonName((wifi_err_reason_t)dropReason) + ")");
+                 " (dropped: " + dropReasonText(dropReason) + ")");
+        logActivity("wifi", "Wi-Fi back after " + formatDuration((now - wifiLostTime) / 1000) +
+                            " (" + dropReasonText(dropReason) + ")");
       }
     }
     return;
@@ -520,9 +659,11 @@ void checkWiFiConnection() {
 // Events
 // ------------------------------------------------------------
 
-void sendWaterStartEvent() {
-  String body = String("{\"event\":\"water_started\",\"password\":\"") +
-                API_PASSWORD + "\"}";
+void sendWaterStartEvent(float startLpm) {
+  String body = String("{\"event\":\"water_started\",\"password\":\"") + API_PASSWORD + "\"" +
+                ",\"start_uptime_s\":" + String(sessionStartTime / 1000) +
+                ",\"start_lpm\":"      + String(startLpm, 1) +
+                eventMeta() + "}";
   enqueueImportant(MSG_API, body);
 }
 
@@ -531,8 +672,216 @@ void sendWaterStopEvent(float totalLiters, unsigned long durationSeconds) {
                 ",\"total_liters\":"     + String(totalLiters, 2) +
                 ",\"duration_seconds\":" + String(durationSeconds) +
                 ",\"paused_seconds\":"   + String(pausedSeconds) +
-                ",\"pause_count\":"      + String(pauseCount) + "}";
+                ",\"pause_count\":"      + String(pauseCount) +
+                ",\"start_uptime_s\":"   + String(sessionStartTime / 1000) +
+                ",\"end_uptime_s\":"     + String(lastFlowTime / 1000) +
+                eventMeta() + "}";
   enqueueImportant(MSG_API, body);
+}
+
+// ------------------------------------------------------------
+// Status: heartbeat to the backend, replies to ntfy commands
+// ------------------------------------------------------------
+
+void sendHeartbeat() {
+  unsigned long now = millis();
+  unsigned long dropAgo   = wifiDropCount ? (now - lastDropTime) / 1000 : 0;
+  unsigned long sessionS  = waterFlowing ? (now - sessionStartTime) / 1000 : 0;
+  float sessionLiters     = waterFlowing ? sessionTotalPulses / PULSES_PER_LITER : 0.0f;
+
+  String body = String("{\"event\":\"heartbeat\",\"password\":\"") + API_PASSWORD + "\"" +
+                ",\"fw\":\""              + FW_VERSION + "\"" +
+                ",\"uptime_s\":"          + String(now / 1000) +
+                ",\"rssi\":"              + String(WiFi.RSSI()) +
+                ",\"ip\":\""              + WiFi.localIP().toString() + "\"" +
+                ",\"wifi_drops\":"        + String(wifiDropCount) +
+                ",\"last_drop_reason\":\"" + (wifiDropCount ? dropReasonText(lastDropReason) : String("")) + "\"" +
+                ",\"last_drop_ago_s\":"   + String(dropAgo) +
+                ",\"flowing\":"           + (waterFlowing ? "true" : "false") +
+                ",\"session_s\":"         + String(sessionS) +
+                ",\"session_liters\":"    + String(sessionLiters, 2) +
+                ",\"outbox\":"            + String(outCount) +
+                ",\"free_heap\":"         + String(ESP.getFreeHeap()) +
+                ",\"min_free_heap\":"     + String(ESP.getMinFreeHeap()) +
+                ",\"reset_reason\":\""    + resetReasonText() + "\"" +
+                ",\"cmd_listener\":"      + (cmdConnected ? "true" : "false");
+
+  // Activity log entries since the last delivered heartbeat
+  int sent = logCount;
+  body += ",\"events\":[";
+  for (int i = 0; i < sent; i++) {
+    const LogEntry& e = activityLog[(logHead + i) % ACTIVITY_LOG_SIZE];
+    if (i) body += ",";
+    body += String("{\"type\":\"") + e.type + "\",\"at_uptime_s\":" + String(e.atS) +
+            ",\"text\":\"" + jsonEscape(e.text) + "\"}";
+  }
+  body += "]}";
+
+  if (sendOnce(MSG_API, body) != SEND_OK) {
+    Console.println("[Heartbeat] Failed (not retried; activity log kept).");
+    return;
+  }
+
+  for (int i = 0; i < sent; i++) {
+    activityLog[logHead].text = "";
+    logHead = (logHead + 1) % ACTIVITY_LOG_SIZE;
+  }
+  logCount -= sent;
+}
+
+void handleHeartbeat() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (heartbeatSent && now - lastHeartbeat < HEARTBEAT_INTERVAL_MS) return;
+  heartbeatSent = true;
+  lastHeartbeat = now;
+  sendHeartbeat();
+}
+
+String statusText() {
+  unsigned long now = millis();
+  int rssi = WiFi.RSSI();
+
+  String text = "📶 Water Monitor v" + String(FW_VERSION) + " — online\n"
+                "Signal: " + String(rssi) + " dBm (" + signalQuality(rssi) + ")"
+                " · IP " + WiFi.localIP().toString() + "\n"
+                "Uptime: " + formatDuration(now / 1000) +
+                " · Wi-Fi drops: " + String(wifiDropCount);
+  if (wifiDropCount > 0) {
+    text += " (last: " + dropReasonText(lastDropReason) + ", " +
+            formatDuration((now - lastDropTime) / 1000) + " ago)";
+  }
+
+  text += "\nWater: ";
+  if (waterFlowing) {
+    text += "flowing " + formatDuration((now - sessionStartTime) / 1000) + ", " +
+            String(sessionTotalPulses / PULSES_PER_LITER, 1) + " L";
+  } else {
+    text += "idle";
+  }
+  text += " · Outbox: " + String(outCount) +
+          " · Free heap: " + String(ESP.getFreeHeap() / 1024) + " KB";
+  return text;
+}
+
+// "https://ntfy.sh/topic" -> host "ntfy.sh", path "/topic"
+void parseCmdUrl() {
+  String url = NTFY_CMD_URL;
+  int start = url.indexOf("://");
+  start = (start < 0) ? 0 : start + 3;
+  int slash = url.indexOf('/', start);
+  cmdHost = url.substring(start, slash);
+  cmdPath = url.substring(slash);
+}
+
+void closeCmd(const String& reason) {
+  cmdClient.stop();
+  cmdConnected   = false;
+  cmdNextConnect = millis() + CMD_RECONNECT_MS;
+  Console.println("[Cmd] Disconnected: " + reason);
+}
+
+void connectCmd() {
+  cmdClient.setInsecure();
+  if (!cmdClient.connect(cmdHost.c_str(), 443, HTTP_TIMEOUT_MS)) {
+    cmdNextConnect = millis() + CMD_RECONNECT_MS;
+    Console.println("[Cmd] Connect failed.");
+    return;
+  }
+
+  String path = cmdPath + "/json";
+  if (cmdLastId.length()) path += "?since=" + cmdLastId;
+
+  // HTTP/1.0 so the stream isn't chunked: just one JSON object per line
+  cmdClient.print("GET " + path + " HTTP/1.0\r\n"
+                  "Host: " + cmdHost + "\r\n"
+                  "User-Agent: water-monitor\r\n\r\n");
+
+  cmdConnected    = true;
+  cmdInBody       = false;
+  cmdLine         = "";
+  cmdLastActivity = millis();
+  Console.println("[Cmd] Listening for commands.");
+}
+
+void runCommand(const String& command) {
+  Console.println("[Cmd] Received: " + command);
+  logActivity("command", "\"" + command + "\" command received");
+
+  if (command == "status") {
+    sendOnce(MSG_STATUS, statusText());
+  } else if (command == "ping") {
+    sendOnce(MSG_STATUS, "🏓 Pong · uptime " + formatDuration(millis() / 1000));
+  } else {
+    Console.println("[Cmd] Unknown command, ignored.");
+  }
+}
+
+void handleCmdLine(const String& line) {
+  if (!cmdInBody) {
+    if (line.startsWith("HTTP/") && line.indexOf(" 200") < 0) {
+      closeCmd(line);
+    } else if (line.length() == 0) {
+      cmdInBody = true;
+    }
+    return;
+  }
+
+  String event = jsonString(line, "event");
+  if (event == "open") {
+    cmdServerTime = jsonNumber(line, "time");
+    return;
+  }
+  if (event != "message") return;  // keepalive
+
+  String id = jsonString(line, "id");
+  if (id.length()) cmdLastId = id;
+
+  // On reconnect ntfy replays messages we missed; skip stale ones
+  unsigned long sentAt = jsonNumber(line, "time");
+  if (cmdServerTime && sentAt + CMD_MAX_AGE_SECONDS < cmdServerTime) {
+    Console.println("[Cmd] Skipping old command.");
+    return;
+  }
+
+  String command = jsonString(line, "message");
+  command.trim();
+  command.toLowerCase();
+  runCommand(command);
+}
+
+// Reads whatever has arrived without waiting, so flow sampling never stalls
+void handleCommands() {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (cmdConnected) closeCmd("Wi-Fi down");
+    return;
+  }
+
+  unsigned long now = millis();
+  if (!cmdConnected) {
+    if ((long)(now - cmdNextConnect) >= 0) connectCmd();
+    return;
+  }
+
+  if (!cmdClient.connected() && !cmdClient.available()) {
+    closeCmd("closed by server");
+    return;
+  }
+  if (now - cmdLastActivity > CMD_KEEPALIVE_TIMEOUT_MS) {
+    closeCmd("no keepalive");
+    return;
+  }
+
+  while (cmdConnected && cmdClient.available()) {
+    char c = cmdClient.read();
+    cmdLastActivity = now;
+    if (c == '\n') {
+      handleCmdLine(cmdLine);
+      cmdLine = "";
+    } else if (c != '\r' && cmdLine.length() < CMD_MAX_LINE) {
+      cmdLine += c;
+    }
+  }
 }
 
 // ------------------------------------------------------------
@@ -579,7 +928,7 @@ void startSession(unsigned long now) {
 
   debugLog("Flow confirmed - Water started!");
 
-  sendWaterStartEvent();
+  sendWaterStartEvent(startLpm);
   enqueueImportant(MSG_NTFY,
     "🚰 Water supply has started\n"
     "📊 Flow: " + String(startLpm, 1) + " L/min");
@@ -671,6 +1020,7 @@ void handleFlowingSample(unsigned long pulses, float rate, int secs,
           pauseCount++;
           pausedSeconds += pauseSecs;
           debugLog("Flow resumed after " + formatDuration(pauseSecs) + " pause");
+          logActivity("pause", "Flow resumed after " + formatDuration(pauseSecs) + " pause");
         }
         resetStopCandidate();
       }
@@ -688,6 +1038,8 @@ void handleFlowingSample(unsigned long pulses, float rate, int secs,
       (now - sessionStartTime) / 1000 >= LONG_FLOW_ALERT_SECONDS) {
     longFlowAlerted = true;
     float litersSoFar = sessionTotalPulses / PULSES_PER_LITER;
+    logActivity("alert", "Water running for " + formatDuration(LONG_FLOW_ALERT_SECONDS) +
+                         ", " + String(litersSoFar, 1) + " L so far");
     enqueueImportant(MSG_ALERT,
       "⚠️ Water has been running for " + formatDuration(LONG_FLOW_ALERT_SECONDS) +
       "\n💧 " + String(litersSoFar, 1) + " L so far. Check for overflow or a leak.");
@@ -706,6 +1058,12 @@ void setup() {
   Serial.begin(115200);
   Console.println("ESP32 booting...");
   Console.printf("Reset reason: %s\n", resetReasonText());
+
+  statusAction = String("http, Status, ") + NTFY_CMD_URL + ", body=status";
+  parseCmdUrl();
+
+  bootId = String(esp_random(), HEX);
+  logActivity("boot", "Booted v" + String(FW_VERSION) + " · reset: " + resetReasonText());
 
   pinMode(FLOW_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseISR, FALLING);
@@ -751,6 +1109,8 @@ void loop() {
 
   processOutbox();
   processDebugQueue();
+  handleHeartbeat();
+  handleCommands();
   handleTelnet();
 
   // Only accept updates while idle, so a flash + reboot never cuts a

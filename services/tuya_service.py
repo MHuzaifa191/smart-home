@@ -7,17 +7,25 @@ from config import (
     TUYA_DEVICE_ID,
 )
 
-api = TuyaOpenAPI(
-    TUYA_API_ENDPOINT,
-    TUYA_ACCESS_ID,
-    TUYA_ACCESS_SECRET,
-)
+# Connect on first use, so requests that don't touch the switch (heartbeats,
+# the status page) don't log in to Tuya every time a new instance starts.
+_api = None
 
-api.connect()
+
+def get_api():
+    global _api
+    if _api is None:
+        _api = TuyaOpenAPI(
+            TUYA_API_ENDPOINT,
+            TUYA_ACCESS_ID,
+            TUYA_ACCESS_SECRET,
+        )
+        _api.connect()
+    return _api
 
 
 def set_switch(state: bool):
-    return api.post(
+    return get_api().post(
         f"/v1.0/devices/{TUYA_DEVICE_ID}/commands",
         {
             "commands": [

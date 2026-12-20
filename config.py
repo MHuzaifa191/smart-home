@@ -11,3 +11,10 @@ TUYA_DEVICE_ID = os.getenv("TUYA_DEVICE_ID")
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC")
 PASSWORD = os.getenv("PASSWORD")
+
+# Upstash Redis (added by the Vercel Marketplace integration)
+KV_REST_API_URL = os.getenv("KV_REST_API_URL")
+KV_REST_API_TOKEN = os.getenv("KV_REST_API_TOKEN")
+
+# Required in the /status?key=... link
+STATUS_KEY = os.getenv("STATUS_KEY")

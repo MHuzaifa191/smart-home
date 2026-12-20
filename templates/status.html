@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Water Monitor Status</title>
+  <style>
+    :root {
+      --bg: #f4f5f7; --card: #ffffff; --text: #1d1f23; --muted: #6b7078;
+      --line: #e5e7eb; --ok: #16a34a; --bad: #dc2626; --warn: #d97706;
+      --water: #0284c7; --chip: #eef0f3;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111315; --card: #1b1e22; --text: #e7e9ec; --muted: #9aa0a8;
+        --line: #2a2e33; --ok: #22c55e; --bad: #f87171; --warn: #fbbf24;
+        --water: #38bdf8; --chip: #262a2f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { max-width: 600px; margin: 0 auto; padding: 20px 16px 40px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 8px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px; }
+    .state { display: flex; align-items: center; gap: 12px; padding: 16px; }
+    .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+    .online .dot { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 25%, transparent); }
+    .offline .dot { background: var(--bad); box-shadow: 0 0 0 4px color-mix(in srgb, var(--bad) 25%, transparent); }
+    .state strong { font-size: 18px; }
+    .row { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--line); }
+    .row:first-child { border-top: 0; }
+    .row > span:first-child { color: var(--muted); }
+    .row > span:last-child { text-align: right; }
+    .bars { display: inline-flex; gap: 2px; align-items: flex-end; height: 12px; margin-right: 6px; vertical-align: -1px; }
+    .bars i { width: 4px; background: var(--line); border-radius: 1px; }
+    .bars i.on { background: var(--text); }
+    .flowing { color: var(--warn); font-weight: 600; }
+    .empty { color: var(--muted); padding: 14px 0; }
+
+    .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
+    .tile .big { font-size: 20px; font-weight: 650; color: var(--water); font-variant-numeric: tabular-nums; }
+    .tile .label { font-size: 12px; color: var(--muted); }
+
+    .item { padding: 11px 0; border-top: 1px solid var(--line); }
+    .item:first-child { border-top: 0; }
+    .item .top { display: flex; justify-content: space-between; gap: 12px; }
+    .item .liters { font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .item.live .liters, .item.live .live-tag { color: var(--warn); }
+    .live-tag { font-size: 12px; font-weight: 600; }
+
+    .pager { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
+    .pager a { color: var(--water); text-decoration: none; font-weight: 600; }
+    .pager .off { color: var(--muted); opacity: .5; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 999px; padding: 4px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+    .chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+    .event { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+    .event:first-child { border-top: 0; }
+    .event .icon { width: 22px; flex: none; text-align: center; }
+    .event .body { min-width: 0; overflow-wrap: anywhere; }
+    .event.hidden { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Water Monitor</h1>
+  <div class="sub">Refreshes every 30 s while you're at the top of the page</div>
+
+  <h2>Status</h2>
+  <div class="card {{ 'online' if online else 'offline' }}">
+    <div class="state">
+      <span class="dot"></span>
+      <div>
+        <strong>{{ 'Online' if online else 'Offline' }}</strong>
+        <div class="sub">
+          {% if last_seen %}
+            Last heartbeat {{ (now - last_seen) | duration }} ago
+          {% else %}
+            No heartbeat received yet
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  {% set s = status or {} %}
+  {% set live = online and s.flowing %}
+
+  <h2>Water usage</h2>
+  <div class="tiles">
+    {% for t in totals %}
+      <div class="tile">
+        <div class="big">{{ '%.0f' % t.liters }} L</div>
+        <div class="label">Last {{ t.label }}</div>
+        <div class="sub">{{ t.count }} session{{ '' if t.count == 1 else 's' }}{% if t.count %} · {{ t.duration | duration }}{% endif %}</div>
+      </div>
+    {% endfor %}
+  </div>
+
+  <h2 id="sessions">Water sessions{% if session_count %} · {{ session_count }}{% endif %}</h2>
+  <div class="card">
+    {% if live and page == 1 %}
+      <div class="item live">
+        <div class="top">
+          <span><span class="live-tag">● Flowing now</span> · started {{ (s.session_s or 0) | duration }} ago</span>
+          <span class="liters">{{ '%.1f' % (s.session_liters or 0) }} L</span>
+        </div>
+        <div class="sub">Totals above count it once it stops</div>
+      </div>
+    {% endif %}
+    {% for x in sessions %}
+      <div class="item">
+        <div class="top">
+          <time data-ts="{{ x.start }}"></time>
+          <span class="liters">{{ '%.1f' % x.liters }} L</span>
+        </div>
+        <div class="sub">
+          {{ x.duration | duration }} · {{ '%.1f' % x.avg_lpm }} L/min avg
+          {% if x.pauses %} · {{ x.pauses }} pause{{ '' if x.pauses == 1 else 's' }} ({{ x.paused | duration }}){% endif %}
+        </div>
+      </div>
+    {% else %}
+      {% if not live %}<div class="empty">No sessions recorded yet</div>{% endif %}
+    {% endfor %}
+    {% if pages > 1 %}
+      <div class="pager">
+        {% if page > 1 %}<a href="{{ url_for('status.status_page', key=key, page=page - 1) }}#sessions">← Newer</a>{% else %}<span class="off">← Newer</span>{% endif %}
+        <span class="sub">Page {{ page }} of {{ pages }}</span>
+        {% if page < pages %}<a href="{{ url_for('status.status_page', key=key, page=page + 1) }}#sessions">Older →</a>{% else %}<span class="off">Older →</span>{% endif %}
+      </div>
+    {% endif %}
+  </div>
+
+  {% set icons = {'water': '💧', 'pause': '⏸️', 'wifi': '📶', 'boot': '🔄', 'outage': '🔴', 'alert': '⚠️', 'command': '💬', 'error': '❗'} %}
+  {% set filters = [('all', 'All'), ('water', 'Water'), ('wifi', 'Wi-Fi'), ('outage', 'Outages'), ('boot', 'Restarts'), ('alert', 'Alerts'), ('error', 'Errors'), ('command', 'Commands')] %}
+  <h2>Activity</h2>
+  <div class="chips" role="group" aria-label="Filter activity">
+    {% for value, label in filters %}
+      <button class="chip" type="button" data-filter="{{ value }}" aria-pressed="{{ 'true' if value == 'all' else 'false' }}">{{ label }}</button>
+    {% endfor %}
+  </div>
+  <div class="card" id="activity">
+    {% for e in events %}
+      {% set group = 'water' if e.type == 'pause' else e.type %}
+      <div class="event" data-type="{{ group }}">
+        <span class="icon">{{ icons.get(e.type, '•') }}</span>
+        <div class="body">
+          <div>{{ e.text }}</div>
+          <div class="sub"><time data-ts="{{ e.time }}"></time></div>
+        </div>
+      </div>
+    {% else %}
+      <div class="empty">No activity recorded yet</div>
+    {% endfor %}
+    <div class="empty" id="no-match" hidden>Nothing of this kind yet</div>
+  </div>
+
+  {% if status %}
+  <h2>{{ 'Device' if online else 'Device (as of last heartbeat)' }}</h2>
+  <div class="card">
+    <div class="row">
+      <span>Signal</span>
+      <span>
+        {% set q = s.rssi | signal %}
+        {% set n = {'excellent': 4, 'good': 3, 'fair': 2, 'weak': 1}.get(q, 0) %}
+        <span class="bars">{% for i in range(4) %}<i class="{{ 'on' if i < n }}" style="height: {{ 3 + i * 3 }}px"></i>{% endfor %}</span>
+        {{ s.rssi }} dBm ({{ q }})
+      </span>
+    </div>
+    <div class="row">
+      <span>Uptime</span>
+      <span>{{ ((s.uptime_s or 0) + ((now - last_seen) if online else 0)) | duration }}</span>
+    </div>
+    <div class="row"><span>Last restart</span><span>{{ s.reset_reason }}</span></div>
+    <div class="row">
+      <span>Wi-Fi drops</span>
+      <span>
+        {{ s.wifi_drops }}
+        {% if s.wifi_drops and s.last_drop_reason %}
+          <span class="sub">· last: {{ s.last_drop_reason }}, {{ s.last_drop_ago_s | duration }} before heartbeat</span>
+        {% endif %}
+      </span>
+    </div>
+    <div class="row"><span>Command listener</span><span>{{ 'Connected' if s.cmd_listener else 'Not connected' }}</span></div>
+    <div class="row"><span>Queued messages</span><span>{{ s.outbox }}</span></div>
+    <div class="row">
+      <span>Free memory</span>
+      <span>{{ ((s.free_heap or 0) // 1024) }} KB <span class="sub">· lowest {{ ((s.min_free_heap or 0) // 1024) }} KB</span></span>
+    </div>
+    <div class="row"><span>IP</span><span>{{ s.ip }}</span></div>
+    <div class="row"><span>Firmware</span><span>v{{ s.fw }}</span></div>
+  </div>
+  {% endif %}
+
+  <h2>Outages</h2>
+  <div class="card">
+    {% for o in outages %}
+      <div class="item">
+        <div class="top">
+          <span><time data-ts="{{ o.start }}"></time> → <time data-ts="{{ o.end }}"></time></span>
+          <span class="liters">{{ (o.end - o.start) | duration }}</span>
+        </div>
+        <div class="sub">{{ o.cause }}</div>
+      </div>
+    {% else %}
+      <div class="empty">No outages recorded</div>
+    {% endfor %}
+  </div>
+</main>
+<script>
+  // Show times in the phone's own time zone
+  const fmt = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  for (const el of document.querySelectorAll("time[data-ts]")) {
+    const d = new Date(Number(el.dataset.ts) * 1000);
+    el.dateTime = d.toISOString();
+    el.textContent = fmt.format(d);
+  }
+
+  // Activity filter, remembered across the auto-refresh
+  const chips = document.querySelectorAll(".chip");
+  const events = document.querySelectorAll(".event");
+  const noMatch = document.getElementById("no-match");
+  function applyFilter(value) {
+    let shown = 0;
+    for (const c of chips) c.setAttribute("aria-pressed", String(c.dataset.filter === value));
+    for (const e of events) {
+      const show = value === "all" || e.dataset.type === value;
+      e.classList.toggle("hidden", !show);
+      if (show) shown++;
+    }
+    noMatch.hidden = shown > 0 || events.length === 0;
+    try { sessionStorage.setItem("activityFilter", value); } catch (_) {}
+  }
+  for (const c of chips) c.addEventListener("click", () => applyFilter(c.dataset.filter));
+  let saved = "all";
+  try { saved = sessionStorage.getItem("activityFilter") || "all"; } catch (_) {}
+  applyFilter(saved);
+
+  // Refresh every 30 s, but not while you're scrolled down reading
+  setInterval(() => {
+    if (document.visibilityState === "visible" && window.scrollY < 100) location.reload();
+  }, 30000);
+</script>
+</body>
+</html>
