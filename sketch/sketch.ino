@@ -3,7 +3,7 @@
 #include <HTTPClient.h>
 #include <esp_system.h>
 #include <ArduinoOTA.h>
-#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL
+#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL, OTA_PASSWORD
 
 // Types declared at the top to avoid Arduino pre-compiler prototype errors
 struct Header {
@@ -60,7 +60,7 @@ ConsoleOut Console;
 // ------------------------------------------------------------
 
 // Bump this on every release so the boot message confirms the update
-const char* FW_VERSION   = "1.2.2";
+const char* FW_VERSION   = "1.2.3";
 const char* OTA_HOSTNAME = "water-monitor";  // shows as a network port in the IDE
 
 #define FLOW_PIN 4
@@ -176,7 +176,7 @@ int  stopMilestone   = 0;
 void IRAM_ATTR pulseISR() {
   unsigned long t = micros();
   if (t - lastPulseUs >= MIN_PULSE_GAP_US) {
-    pulseCount++;
+    pulseCount = pulseCount + 1;  // ++ on a volatile is deprecated in C++20
     lastPulseUs = t;
   }
 }
@@ -410,7 +410,7 @@ void handleTelnet() {
       telnetClient.println("[Telnet] Another client connected. Bye.");
       telnetClient.stop();
     }
-    telnetClient = telnetServer.available();
+    telnetClient = telnetServer.accept();
     telnetClient.printf("=== Water Monitor v%s | uptime %s | %s ===\n",
                         FW_VERSION,
                         formatDuration(millis() / 1000).c_str(),
