@@ -18,3 +18,7 @@ KV_REST_API_TOKEN = os.getenv("KV_REST_API_TOKEN")
 
 # Required in the /status?key=... link
 STATUS_KEY = os.getenv("STATUS_KEY")
+
+# Web push for the status app's notifications
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY")
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY")

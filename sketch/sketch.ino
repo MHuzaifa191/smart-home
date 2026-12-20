@@ -3,7 +3,7 @@
 #include <HTTPClient.h>
 #include <esp_system.h>
 #include <ArduinoOTA.h>
-#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL, NTFY_CMD_URL, OTA_PASSWORD
+#include "secrets.h"  // WIFI_NETWORKS, API_URL, API_PASSWORD, NTFY_URL, DEBUG_NTFY_URL, NTFY_CMD_URL, OTA_PASSWORD
 
 // Types declared at the top to avoid Arduino pre-compiler prototype errors
 struct Header {
@@ -105,9 +105,14 @@ const int STOP_LOG_EVERY_N  = 60;
 
 // --- Networking ---
 const unsigned long HTTP_TIMEOUT_MS        = 5000;
-// The core's auto-reconnect doesn't always bring the link back, so nudge it
-// ourselves. Long enough not to cut off a connect attempt in progress.
-const unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
+// Give a connect attempt this long before scanning for another known
+// network. Long enough not to cut off a connect attempt in progress.
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_SCAN_TIMEOUT_MS    = 10000;
+// While on a fallback network, look for a more preferred one this often,
+// and switch only if it's at least this strong
+const unsigned long WIFI_PREFERRED_CHECK_MS = 300000;
+const int           WIFI_SWITCH_MIN_RSSI    = -80;
 
 // Important messages (API + main ntfy) wait in an outbox until sent, so
 // events aren't lost during a Wi-Fi outage and the loop is never blocked
@@ -151,6 +156,12 @@ bool otaStarted       = false;
 bool telnetStarted    = false;
 unsigned long lastWiFiAttemptTime = 0;
 unsigned long wifiLostTime        = 0;
+// Index into WIFI_NETWORKS (secrets.h) of the network joined or being tried
+const int WIFI_NETWORK_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
+int  wifiIndex     = 0;
+bool wifiScanning  = false;
+bool wifiSwitching = false;  // leaving a fallback on purpose, not a drop
+unsigned long lastPreferredCheck = 0;
 // First disconnect reason since the last connect (set from the Wi-Fi event task)
 volatile uint8_t wifiDropReason   = 0;
 // Drop history for heartbeats and status replies
@@ -594,15 +605,115 @@ void onWiFiDisconnected(arduino_event_id_t event, arduino_event_info_t info) {
   if (wifiDropReason == 0) wifiDropReason = info.wifi_sta_disconnected.reason;
 }
 
+void connectToNetwork(int index) {
+  wifiIndex = index;
+  lastWiFiAttemptTime = millis();
+  Console.printf("[WiFi] Connecting to %s...\n", WIFI_NETWORKS[index][0]);
+  WiFi.begin(WIFI_NETWORKS[index][0], WIFI_NETWORKS[index][1]);
+}
+
 void beginWiFi() {
   WiFi.onEvent(onWiFiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWiFiAttemptTime = millis();
-  Console.println("[WiFi] Connecting...");
+  connectToNetwork(0);
+}
+
+// e.g. "Backup-WiFi (fallback 1)" for anything but the first network
+String networkLabel() {
+  String label = WiFi.SSID();
+  if (wifiIndex > 0) label += " (fallback " + String(wifiIndex) + ")";
+  return label;
+}
+
+// The most preferred known network above `limit` in the finished scan that
+// is at least minRssi strong, or -1
+int preferredNetworkInScan(int found, int limit, int minRssi) {
+  for (int i = 0; i < limit; i++) {
+    for (int j = 0; j < found; j++) {
+      if (WiFi.SSID(j) == WIFI_NETWORKS[i][0] && WiFi.RSSI(j) >= minRssi) return i;
+    }
+  }
+  return -1;
+}
+
+// Starts a background scan. Returns false if the radio refused.
+bool startWiFiScan() {
+  wifiScanning = (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING);
+  return wifiScanning;
+}
+
+// Returns the number of networks found, WIFI_SCAN_RUNNING while scanning,
+// or WIFI_SCAN_FAILED. Call scanDelete() after reading the results.
+int16_t wifiScanResult(unsigned long startedAt) {
+  int16_t found = WiFi.scanComplete();
+  if (found == WIFI_SCAN_RUNNING && millis() - startedAt < WIFI_SCAN_TIMEOUT_MS) {
+    return WIFI_SCAN_RUNNING;
+  }
+  wifiScanning = false;
+  return found < 0 ? WIFI_SCAN_FAILED : found;
+}
+
+void onWiFiConnected(unsigned long now) {
+  wifiWasConnected = true;
+  lastPreferredCheck = now;
+  uint8_t dropReason = wifiDropReason;
+  wifiDropReason = 0;
+  String ip = WiFi.localIP().toString();
+  Console.println("[WiFi] Connected to " + networkLabel() + ". IP: " + ip);
+
+  if (!otaStarted) setupOTA();
+  if (!telnetStarted) setupTelnet();
+
+  if (!bootAnnounced) {
+    bootAnnounced = true;
+    enqueueImportant(MSG_NTFY,
+      "🟢 ESP32 Water Monitor Online\n"
+      "Wi-Fi: " + networkLabel() + " (" + String(WiFi.RSSI()) + " dBm)\n"
+      "IP: " + ip + "\n"
+      "Firmware: v" + String(FW_VERSION) + "\n"
+      "Reset reason: " + String(resetReasonText()));
+    logActivity("wifi", "Connected to " + networkLabel());
+  } else if (wifiSwitching) {
+    wifiSwitching = false;
+    debugLog("Switched Wi-Fi to " + networkLabel());
+    logActivity("wifi", "Switched to " + networkLabel());
+  } else {
+    wifiDropCount++;
+    lastDropReason = dropReason;
+    lastDropTime   = wifiLostTime;
+    String back = "Wi-Fi back on " + networkLabel() + " after " +
+                  formatDuration((now - wifiLostTime) / 1000) +
+                  " (dropped: " + dropReasonText(dropReason) + ")";
+    debugLog(back);
+    logActivity("wifi", back);
+  }
+}
+
+// On a fallback network, look for a more preferred one now and then
+void checkPreferredNetwork(unsigned long now) {
+  if (wifiIndex == 0) return;
+
+  if (wifiScanning) {
+    int16_t found = wifiScanResult(lastPreferredCheck);
+    if (found == WIFI_SCAN_RUNNING) return;
+    int better = found > 0 ? preferredNetworkInScan(found, wifiIndex, WIFI_SWITCH_MIN_RSSI) : -1;
+    WiFi.scanDelete();
+    if (better >= 0) {
+      Console.printf("[WiFi] %s is back, switching to it\n", WIFI_NETWORKS[better][0]);
+      wifiSwitching = true;
+      WiFi.disconnect();
+      connectToNetwork(better);
+    }
+    return;
+  }
+
+  if (now - lastPreferredCheck >= WIFI_PREFERRED_CHECK_MS) {
+    lastPreferredCheck = now;
+    startWiFiScan();
+  }
 }
 
 void checkWiFiConnection() {
@@ -610,33 +721,8 @@ void checkWiFiConnection() {
   unsigned long now = millis();
 
   if (connected) {
-    if (!wifiWasConnected) {
-      wifiWasConnected = true;
-      uint8_t dropReason = wifiDropReason;
-      wifiDropReason = 0;
-      String ip = WiFi.localIP().toString();
-      Console.println("[WiFi] Connected. IP: " + ip);
-
-      if (!otaStarted) setupOTA();
-      if (!telnetStarted) setupTelnet();
-
-      if (!bootAnnounced) {
-        bootAnnounced = true;
-        enqueueImportant(MSG_NTFY,
-          "🟢 ESP32 Water Monitor Online\n"
-          "IP: " + ip + "\n"
-          "Firmware: v" + String(FW_VERSION) + "\n"
-          "Reset reason: " + String(resetReasonText()));
-      } else {
-        wifiDropCount++;
-        lastDropReason = dropReason;
-        lastDropTime   = wifiLostTime;
-        debugLog("WiFi back after " + formatDuration((now - wifiLostTime) / 1000) +
-                 " (dropped: " + dropReasonText(dropReason) + ")");
-        logActivity("wifi", "Wi-Fi back after " + formatDuration((now - wifiLostTime) / 1000) +
-                            " (" + dropReasonText(dropReason) + ")");
-      }
-    }
+    if (!wifiWasConnected) onWiFiConnected(now);
+    checkPreferredNetwork(now);
     return;
   }
 
@@ -644,14 +730,34 @@ void checkWiFiConnection() {
     wifiWasConnected = false;
     wifiLostTime = now;
     lastWiFiAttemptTime = now;
+    if (wifiScanning) {  // a preferred-network scan was running
+      WiFi.scanDelete();
+      wifiScanning = false;
+    }
     Console.println("[WiFi] Connection lost. Auto-reconnect running...");
     return;
   }
 
-  if (now - lastWiFiAttemptTime >= WIFI_RETRY_INTERVAL_MS) {
+  // The current network didn't come back in time: scan and join the most
+  // preferred known network in range, or try the next one blind
+  if (wifiScanning) {
+    int16_t found = wifiScanResult(lastWiFiAttemptTime);
+    if (found == WIFI_SCAN_RUNNING) return;
+    int best = found > 0 ? preferredNetworkInScan(found, WIFI_NETWORK_COUNT, -127) : -1;
+    WiFi.scanDelete();
+    if (best < 0) {
+      best = (wifiIndex + 1) % WIFI_NETWORK_COUNT;
+      Console.println("[WiFi] No known network in range. Trying the next one anyway.");
+    }
+    connectToNetwork(best);
+    return;
+  }
+
+  if (now - lastWiFiAttemptTime >= WIFI_CONNECT_TIMEOUT_MS) {
+    Console.println("[WiFi] Still disconnected. Scanning for known networks...");
+    WiFi.disconnect();  // stop the current attempt so the scan can run
     lastWiFiAttemptTime = now;
-    Console.println("[WiFi] Still disconnected. Nudging reconnect...");
-    WiFi.reconnect();
+    if (!startWiFiScan()) connectToNetwork((wifiIndex + 1) % WIFI_NETWORK_COUNT);
   }
 }
 
@@ -693,6 +799,10 @@ void sendHeartbeat() {
                 ",\"fw\":\""              + FW_VERSION + "\"" +
                 ",\"uptime_s\":"          + String(now / 1000) +
                 ",\"rssi\":"              + String(WiFi.RSSI()) +
+                ",\"ssid\":\""            + jsonEscape(WiFi.SSID()) + "\"" +
+                ",\"channel\":"           + String(WiFi.channel()) +
+                ",\"wifi_rank\":"         + String(wifiIndex + 1) +
+                ",\"wifi_networks\":"     + String(WIFI_NETWORK_COUNT) +
                 ",\"ip\":\""              + WiFi.localIP().toString() + "\"" +
                 ",\"wifi_drops\":"        + String(wifiDropCount) +
                 ",\"last_drop_reason\":\"" + (wifiDropCount ? dropReasonText(lastDropReason) : String("")) + "\"" +
@@ -743,6 +853,7 @@ String statusText() {
   int rssi = WiFi.RSSI();
 
   String text = "📶 Water Monitor v" + String(FW_VERSION) + " — online\n"
+                "Wi-Fi: " + networkLabel() + " · ch " + String(WiFi.channel()) + "\n"
                 "Signal: " + String(rssi) + " dBm (" + signalQuality(rssi) + ")"
                 " · IP " + WiFi.localIP().toString() + "\n"
                 "Uptime: " + formatDuration(now / 1000) +

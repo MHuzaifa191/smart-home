@@ -2,125 +2,252 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex">
-  <title>Water Monitor Status</title>
+  <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1113" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/favicon-32.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Water">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Water Monitor</title>
   <style>
+    /* Design tokens: 4px spacing scale, one accent, status colours that keep
+       4.5:1 contrast on their card background in both themes */
     :root {
-      --bg: #f4f5f7; --card: #ffffff; --text: #1d1f23; --muted: #6b7078;
-      --line: #e5e7eb; --ok: #16a34a; --bad: #dc2626; --warn: #d97706;
-      --water: #0284c7; --chip: #eef0f3;
+      --bg: #f4f5f7; --card: #ffffff; --raised: #f8f9fa; --text: #16181c; --muted: #5f6570;
+      --line: #e3e6ea; --accent: #0369a1; --accent-soft: #e0f2fe; --on-accent: #ffffff;
+      --ok: #15803d; --ok-soft: #dcfce7; --bad: #b91c1c; --bad-soft: #fee2e2;
+      --warn: #b45309; --warn-soft: #fef3c7; --bar: #7dd3fc; --bar-today: #0369a1;
+      --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+      --radius: 14px; --tap: 44px;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #111315; --card: #1b1e22; --text: #e7e9ec; --muted: #9aa0a8;
-        --line: #2a2e33; --ok: #22c55e; --bad: #f87171; --warn: #fbbf24;
-        --water: #38bdf8; --chip: #262a2f;
+        --bg: #0f1113; --card: #191c20; --raised: #20242a; --text: #e8eaed; --muted: #a2a8b0;
+        --line: #2a2f35; --accent: #38bdf8; --accent-soft: #0c2a3b; --on-accent: #062b40;
+        --ok: #4ade80; --ok-soft: #0f2a1a; --bad: #fca5a5; --bad-soft: #3a1414;
+        --warn: #fbbf24; --warn-soft: #33260a; --bar: #0e7490; --bar-today: #38bdf8;
       }
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { -webkit-text-size-adjust: 100%; }
     body {
       margin: 0; background: var(--bg); color: var(--text);
       font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     }
-    main { max-width: 600px; margin: 0 auto; padding: 20px 16px 40px; }
-    h1 { font-size: 20px; margin: 0 0 4px; }
-    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 8px; }
+    main { max-width: 720px; margin: 0 auto; padding: var(--s5) var(--s4) 48px; }
+    h1 { font-size: 22px; line-height: 1.2; margin: 0; }
+    h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: var(--s6) 0 var(--s2); }
     .sub { color: var(--muted); font-size: 13px; }
-    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px; }
-    .state { display: flex; align-items: center; gap: 12px; padding: 16px; }
-    .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
-    .online .dot { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 25%, transparent); }
-    .offline .dot { background: var(--bad); box-shadow: 0 0 0 4px color-mix(in srgb, var(--bad) 25%, transparent); }
-    .state strong { font-size: 18px; }
-    .row { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--line); }
+    .num { font-variant-numeric: tabular-nums; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s1) var(--s4); }
+    a { color: var(--accent); }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+    /* Header */
+    .top { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+    .brand { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+    .brand img { width: 36px; height: 36px; border-radius: 9px; flex: none; }
+    .pill { display: inline-flex; align-items: center; gap: var(--s2); padding: 6px 12px; border-radius: 999px; font-size: 14px; font-weight: 600; white-space: nowrap; }
+    .pill.online { color: var(--ok); background: var(--ok-soft); }
+    .pill.offline { color: var(--bad); background: var(--bad-soft); }
+    .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .heartbeat { margin-top: var(--s2); }
+    .tag { display: inline-block; font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-soft); border-radius: 999px; padding: 1px 8px; vertical-align: 1px; }
+    .banner { margin-top: var(--s3); padding: var(--s3) var(--s4); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 14px; font-weight: 600; }
+
+    /* "Now" card */
+    .now { margin-top: var(--s5); padding: var(--s4) var(--s5); display: flex; align-items: center; gap: var(--s3); }
+    .now .icon { width: 52px; height: 52px; flex: none; border-radius: 50%; display: grid; place-items: center; font-size: 26px; background: var(--raised); }
+    .now.flowing .icon { background: var(--accent-soft); }
+    .now > div:nth-child(2) { min-width: 0; }
+    .now .state { font-size: 20px; font-weight: 700; line-height: 1.2; }
+    .now.flowing .state { color: var(--accent); }
+    .now .live { font-size: 26px; font-weight: 700; margin-left: auto; text-align: right; line-height: 1.1; white-space: nowrap; }
+    .now .live small { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
+    .pulse { animation: pulse 1.6s ease-in-out infinite; }
+    @keyframes pulse { 50% { transform: scale(1.08); opacity: .75; } }
+    @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+
+    /* KPI tiles */
+    .kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s3); }
+    @media (min-width: 640px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s4); min-width: 0; }
+    .kpi .label { font-size: 13px; color: var(--muted); }
+    .kpi .value { font-size: 26px; font-weight: 700; line-height: 1.15; margin: var(--s1) 0; }
+    .kpi .value span { font-size: 15px; font-weight: 600; color: var(--muted); }
+    .delta { font-size: 13px; color: var(--muted); }
+    .delta b { font-weight: 600; color: var(--text); }
+
+    /* Daily chart */
+    .chart { padding: var(--s4); }
+    .chart svg { display: block; width: 100%; height: 160px; overflow: visible; }
+    .chart rect.bar { fill: var(--bar); cursor: pointer; }
+    .chart rect.bar.today { fill: var(--bar-today); }
+    .chart rect.bar:focus, .chart rect.bar.selected { fill: var(--accent); outline: none; }
+    .chart text { fill: var(--muted); font-size: 11px; }
+    .chart .caption { margin-top: var(--s3); font-size: 14px; min-height: 21px; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: var(--s2);
+      min-height: var(--tap); padding: 0 var(--s4); border-radius: 10px; font: inherit; font-weight: 600;
+      cursor: pointer; border: 1px solid var(--line); background: var(--card); color: var(--text);
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .btn[disabled] { opacity: .55; cursor: default; }
+    .notify { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); padding: var(--s4); }
+    .notify .text { flex: 1 1 220px; }
+    .notify .actions { display: flex; gap: var(--s2); flex-wrap: wrap; }
+
+    /* Lists */
+    .row { display: flex; justify-content: space-between; gap: var(--s4); padding: var(--s3) 0; border-top: 1px solid var(--line); }
     .row:first-child { border-top: 0; }
     .row > span:first-child { color: var(--muted); }
-    .row > span:last-child { text-align: right; }
+    .row > span:last-child { text-align: right; min-width: 0; overflow-wrap: anywhere; }
+    .item { padding: var(--s3) 0; border-top: 1px solid var(--line); }
+    .item:first-child { border-top: 0; }
+    .item .line { display: flex; justify-content: space-between; gap: var(--s3); }
+    .item .liters { font-weight: 700; white-space: nowrap; }
+    .empty { color: var(--muted); padding: var(--s4) 0; }
+    .pager { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line); padding: var(--s2) 0; }
+    .pager a, .pager span.off { min-height: var(--tap); display: inline-flex; align-items: center; padding: 0 var(--s2); font-weight: 600; text-decoration: none; }
+    .pager span.off { color: var(--muted); opacity: .5; }
     .bars { display: inline-flex; gap: 2px; align-items: flex-end; height: 12px; margin-right: 6px; vertical-align: -1px; }
     .bars i { width: 4px; background: var(--line); border-radius: 1px; }
     .bars i.on { background: var(--text); }
-    .flowing { color: var(--warn); font-weight: 600; }
-    .empty { color: var(--muted); padding: 14px 0; }
 
-    .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-    .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
-    .tile .big { font-size: 20px; font-weight: 650; color: var(--water); font-variant-numeric: tabular-nums; }
-    .tile .label { font-size: 12px; color: var(--muted); }
-
-    .item { padding: 11px 0; border-top: 1px solid var(--line); }
-    .item:first-child { border-top: 0; }
-    .item .top { display: flex; justify-content: space-between; gap: 12px; }
-    .item .liters { font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .item.live .liters, .item.live .live-tag { color: var(--warn); }
-    .live-tag { font-size: 12px; font-weight: 600; }
-
-    .pager { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
-    .pager a { color: var(--water); text-decoration: none; font-weight: 600; }
-    .pager .off { color: var(--muted); opacity: .5; }
-
-    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-    .chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 999px; padding: 4px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+    /* Activity filters scroll sideways on narrow screens instead of wrapping */
+    .chips { display: flex; gap: var(--s2); overflow-x: auto; padding: 2px 2px var(--s2); margin: 0 -2px; scrollbar-width: none; }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: none; min-height: var(--tap); padding: 0 var(--s4); border-radius: 999px; font: inherit; font-size: 14px;
+      border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer;
+    }
     .chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
-    .event { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+    .event { display: flex; gap: var(--s3); padding: var(--s3) 0; border-top: 1px solid var(--line); }
     .event:first-child { border-top: 0; }
-    .event .icon { width: 22px; flex: none; text-align: center; }
+    .event .ico { width: 24px; flex: none; text-align: center; }
     .event .body { min-width: 0; overflow-wrap: anywhere; }
-    .event.hidden { display: none; }
+    .event[hidden] { display: none; }
+    .more { display: block; width: 100%; margin: var(--s2) 0 var(--s3); }
   </style>
 </head>
-<body>
+<body data-rendered="{{ now | round | int }}">
 <main>
-  <h1>Water Monitor</h1>
-  <div class="sub">Refreshes every 30 s while you're at the top of the page</div>
-
-  <h2>Status</h2>
-  <div class="card {{ 'online' if online else 'offline' }}">
-    <div class="state">
-      <span class="dot"></span>
-      <div>
-        <strong>{{ 'Online' if online else 'Offline' }}</strong>
-        <div class="sub">
-          {% if last_seen %}
-            Last heartbeat {{ (now - last_seen) | duration }} ago
-          {% else %}
-            No heartbeat received yet
-          {% endif %}
-        </div>
-      </div>
-    </div>
-  </div>
-
   {% set s = status or {} %}
   {% set live = online and s.flowing %}
 
+  <header>
+    <div class="top">
+      <div class="brand">
+        <img src="/icons/icon-192.png" alt="">
+        <h1>Water Monitor</h1>
+      </div>
+      <span class="pill {{ 'online' if online else 'offline' }}" role="status">
+        <span class="dot" aria-hidden="true"></span>{{ 'Online' if online else 'Offline' }}
+      </span>
+    </div>
+    <div class="heartbeat sub">
+      {% if last_seen %}
+        Last heartbeat {{ (now - last_seen) | duration }} ago
+        {% if s.ssid %}
+          · {{ 'on' if online else 'was on' }} {{ s.ssid }}
+          {% if (s.wifi_rank or 1) > 1 %}<span class="tag">fallback</span>{% endif %}
+        {% endif %}
+      {% else %}
+        No heartbeat received yet
+      {% endif %}
+    </div>
+    <div class="banner" id="stale" hidden></div>
+  </header>
+
+  {# What the water is doing right now #}
+  <section class="card now {{ 'flowing' if live }}" aria-label="Water right now">
+    {% if live %}
+      <div class="icon pulse" aria-hidden="true">💧</div>
+      <div>
+        <div class="state">Water flowing</div>
+        <div class="sub">Started {{ (s.session_s or 0) | duration }} ago</div>
+      </div>
+      <div class="live num">{{ '%.1f' % (s.session_liters or 0) }} L<small>so far</small></div>
+    {% elif online %}
+      <div class="icon" aria-hidden="true">🚰</div>
+      <div>
+        <div class="state">No water flowing</div>
+        <div class="sub">
+          {% if last_session %}Last ran <time data-ts="{{ last_session.end }}" data-style="relative"></time> · {{ '%.1f' % last_session.liters }} L{% else %}No sessions recorded yet{% endif %}
+        </div>
+      </div>
+    {% else %}
+      <div class="icon" aria-hidden="true">❔</div>
+      <div>
+        <div class="state">Unknown</div>
+        <div class="sub">The monitor is offline, so water use isn't being reported right now.</div>
+      </div>
+    {% endif %}
+  </section>
+
+  {# Headline numbers: each window compared with the one before it #}
   <h2>Water usage</h2>
-  <div class="tiles">
+  <div class="kpis">
     {% for t in totals %}
-      <div class="tile">
-        <div class="big">{{ '%.0f' % t.liters }} L</div>
+      <div class="kpi">
         <div class="label">Last {{ t.label }}</div>
-        <div class="sub">{{ t.count }} session{{ '' if t.count == 1 else 's' }}{% if t.count %} · {{ t.duration | duration }}{% endif %}</div>
+        <div class="value num">{{ '%.0f' % t.liters }} <span>L</span></div>
+        <div class="delta">
+          {% if t.change is not none %}
+            <b>{{ '▲' if t.change >= 0 else '▼' }} {{ '%.0f' % (t.change | abs) }}%</b>
+            <span class="visually-hidden">{{ 'more' if t.change >= 0 else 'less' }} than</span>
+            vs previous {{ t.label }}
+          {% else %}
+            {{ t.count }} session{{ '' if t.count == 1 else 's' }}
+          {% endif %}
+        </div>
       </div>
     {% endfor %}
+    <div class="kpi">
+      <div class="label">Daily average</div>
+      <div class="value num">{{ '%.0f' % daily_average }} <span>L</span></div>
+      <div class="delta">over the last 30 days</div>
+    </div>
   </div>
+
+  <h2>Last 14 days</h2>
+  <div class="card chart">
+    <svg id="chart" role="img" aria-labelledby="chart-caption"></svg>
+    <div class="caption sub" id="chart-caption" aria-live="polite">Tap a bar to see that day's total</div>
+  </div>
+  <script type="application/json" id="chart-data">{{ chart | tojson }}</script>
+
+  {% if push_enabled %}
+  <h2>Notifications</h2>
+  <div class="card notify">
+    <div class="text">
+      <div id="push-title"><b>Get notified on this phone</b></div>
+      <div class="sub" id="push-detail">When water starts or stops, and if it runs for an hour.</div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="push-toggle" type="button" hidden>Turn on</button>
+      <button class="btn" id="push-test" type="button" hidden>Send test</button>
+      <button class="btn" id="install" type="button" hidden>Install app</button>
+    </div>
+  </div>
+  {% endif %}
 
   <h2 id="sessions">Water sessions{% if session_count %} · {{ session_count }}{% endif %}</h2>
   <div class="card">
-    {% if live and page == 1 %}
-      <div class="item live">
-        <div class="top">
-          <span><span class="live-tag">● Flowing now</span> · started {{ (s.session_s or 0) | duration }} ago</span>
-          <span class="liters">{{ '%.1f' % (s.session_liters or 0) }} L</span>
-        </div>
-        <div class="sub">Totals above count it once it stops</div>
-      </div>
-    {% endif %}
     {% for x in sessions %}
       <div class="item">
-        <div class="top">
+        <div class="line">
           <time data-ts="{{ x.start }}"></time>
-          <span class="liters">{{ '%.1f' % x.liters }} L</span>
+          <span class="liters num">{{ '%.1f' % x.liters }} L</span>
         </div>
         <div class="sub">
           {{ x.duration | duration }} · {{ '%.1f' % x.avg_lpm }} L/min avg
@@ -128,14 +255,14 @@
         </div>
       </div>
     {% else %}
-      {% if not live %}<div class="empty">No sessions recorded yet</div>{% endif %}
+      <div class="empty">No sessions recorded yet</div>
     {% endfor %}
     {% if pages > 1 %}
-      <div class="pager">
-        {% if page > 1 %}<a href="{{ url_for('status.status_page', key=key, page=page - 1) }}#sessions">← Newer</a>{% else %}<span class="off">← Newer</span>{% endif %}
+      <nav class="pager" aria-label="Session pages">
+        {% if page > 1 %}<a href="{{ url_for('status.status_page', page=page - 1) }}#sessions">← Newer</a>{% else %}<span class="off">← Newer</span>{% endif %}
         <span class="sub">Page {{ page }} of {{ pages }}</span>
-        {% if page < pages %}<a href="{{ url_for('status.status_page', key=key, page=page + 1) }}#sessions">Older →</a>{% else %}<span class="off">Older →</span>{% endif %}
-      </div>
+        {% if page < pages %}<a href="{{ url_for('status.status_page', page=page + 1) }}#sessions">Older →</a>{% else %}<span class="off">Older →</span>{% endif %}
+      </nav>
     {% endif %}
   </div>
 
@@ -149,9 +276,8 @@
   </div>
   <div class="card" id="activity">
     {% for e in events %}
-      {% set group = 'water' if e.type == 'pause' else e.type %}
-      <div class="event" data-type="{{ group }}">
-        <span class="icon">{{ icons.get(e.type, '•') }}</span>
+      <div class="event" data-type="{{ 'water' if e.type == 'pause' else e.type }}">
+        <span class="ico" aria-hidden="true">{{ icons.get(e.type, '•') }}</span>
         <div class="body">
           <div>{{ e.text }}</div>
           <div class="sub"><time data-ts="{{ e.time }}"></time></div>
@@ -161,23 +287,37 @@
       <div class="empty">No activity recorded yet</div>
     {% endfor %}
     <div class="empty" id="no-match" hidden>Nothing of this kind yet</div>
+    <button class="btn more" id="more" type="button" hidden>Show more</button>
   </div>
 
   {% if status %}
   <h2>{{ 'Device' if online else 'Device (as of last heartbeat)' }}</h2>
   <div class="card">
+    {% if s.ssid %}
+    <div class="row">
+      <span>Wi-Fi network</span>
+      <span>
+        {{ s.ssid }}{% if s.channel %} <span class="sub">· ch {{ s.channel }}</span>{% endif %}
+        {% if (s.wifi_rank or 1) > 1 %}
+          <br><span class="tag">fallback {{ s.wifi_rank - 1 }}</span> <span class="sub">choice {{ s.wifi_rank }} of {{ s.wifi_networks }}</span>
+        {% elif s.wifi_networks %}
+          <br><span class="sub">preferred network</span>
+        {% endif %}
+      </span>
+    </div>
+    {% endif %}
     <div class="row">
       <span>Signal</span>
       <span>
         {% set q = s.rssi | signal %}
         {% set n = {'excellent': 4, 'good': 3, 'fair': 2, 'weak': 1}.get(q, 0) %}
-        <span class="bars">{% for i in range(4) %}<i class="{{ 'on' if i < n }}" style="height: {{ 3 + i * 3 }}px"></i>{% endfor %}</span>
+        <span class="bars" aria-hidden="true">{% for i in range(4) %}<i class="{{ 'on' if i < n }}" style="height: {{ 3 + i * 3 }}px"></i>{% endfor %}</span>
         {{ s.rssi }} dBm ({{ q }})
       </span>
     </div>
     <div class="row">
       <span>Uptime</span>
-      <span>{{ ((s.uptime_s or 0) + ((now - last_seen) if online else 0)) | duration }}</span>
+      <span class="num">{{ ((s.uptime_s or 0) + ((now - last_seen) if online else 0)) | duration }}</span>
     </div>
     <div class="row"><span>Last restart</span><span>{{ s.reset_reason }}</span></div>
     <div class="row">
@@ -185,17 +325,17 @@
       <span>
         {{ s.wifi_drops }}
         {% if s.wifi_drops and s.last_drop_reason %}
-          <span class="sub">· last: {{ s.last_drop_reason }}, {{ s.last_drop_ago_s | duration }} before heartbeat</span>
+          <br><span class="sub">last: {{ s.last_drop_reason }}, {{ s.last_drop_ago_s | duration }} before heartbeat</span>
         {% endif %}
       </span>
     </div>
     <div class="row"><span>Command listener</span><span>{{ 'Connected' if s.cmd_listener else 'Not connected' }}</span></div>
-    <div class="row"><span>Queued messages</span><span>{{ s.outbox }}</span></div>
+    <div class="row"><span>Queued messages</span><span class="num">{{ s.outbox }}</span></div>
     <div class="row">
       <span>Free memory</span>
-      <span>{{ ((s.free_heap or 0) // 1024) }} KB <span class="sub">· lowest {{ ((s.min_free_heap or 0) // 1024) }} KB</span></span>
+      <span class="num">{{ ((s.free_heap or 0) // 1024) }} KB <span class="sub">· lowest {{ ((s.min_free_heap or 0) // 1024) }} KB</span></span>
     </div>
-    <div class="row"><span>IP</span><span>{{ s.ip }}</span></div>
+    <div class="row"><span>IP</span><span class="num">{{ s.ip }}</span></div>
     <div class="row"><span>Firmware</span><span>v{{ s.fw }}</span></div>
   </div>
   {% endif %}
@@ -204,9 +344,9 @@
   <div class="card">
     {% for o in outages %}
       <div class="item">
-        <div class="top">
+        <div class="line">
           <span><time data-ts="{{ o.start }}"></time> → <time data-ts="{{ o.end }}"></time></span>
-          <span class="liters">{{ (o.end - o.start) | duration }}</span>
+          <span class="liters num">{{ (o.end - o.start) | duration }}</span>
         </div>
         <div class="sub">{{ o.cause }}</div>
       </div>
@@ -215,39 +355,219 @@
     {% endfor %}
   </div>
 </main>
+
 <script>
-  // Show times in the phone's own time zone
-  const fmt = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  // ---- Times, in the phone's own time zone --------------------------------
+  const when = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  const rel = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  function relative(seconds) {
+    const ago = Date.now() / 1000 - seconds;
+    if (ago < 3600) return rel.format(-Math.max(1, Math.round(ago / 60)), "minute");
+    if (ago < 86400) return rel.format(-Math.round(ago / 3600), "hour");
+    return rel.format(-Math.round(ago / 86400), "day");
+  }
   for (const el of document.querySelectorAll("time[data-ts]")) {
-    const d = new Date(Number(el.dataset.ts) * 1000);
-    el.dateTime = d.toISOString();
-    el.textContent = fmt.format(d);
+    const ts = Number(el.dataset.ts);
+    el.dateTime = new Date(ts * 1000).toISOString();
+    el.textContent = el.dataset.style === "relative" ? relative(ts) : when.format(new Date(ts * 1000));
   }
 
-  // Activity filter, remembered across the auto-refresh
-  const chips = document.querySelectorAll(".chip");
-  const events = document.querySelectorAll(".event");
-  const noMatch = document.getElementById("no-match");
-  function applyFilter(value) {
-    let shown = 0;
-    for (const c of chips) c.setAttribute("aria-pressed", String(c.dataset.filter === value));
-    for (const e of events) {
-      const show = value === "all" || e.dataset.type === value;
-      e.classList.toggle("hidden", !show);
-      if (show) shown++;
+  // ---- Offline: the service worker served a saved copy ----------------------
+  const rendered = Number(document.body.dataset.rendered);
+  if (Date.now() / 1000 - rendered > 120) {
+    const banner = document.getElementById("stale");
+    banner.textContent = "No connection. Showing data saved " + relative(rendered) + ".";
+    banner.hidden = false;
+  }
+
+  // ---- Daily usage chart (last 14 days) ------------------------------------
+  (function () {
+    const svg = document.getElementById("chart");
+    const caption = document.getElementById("chart-caption");
+    const sessions = JSON.parse(document.getElementById("chart-data").textContent);
+    const days = [];
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(today); d.setDate(d.getDate() - i);
+      days.push({ date: d, liters: 0, count: 0 });
     }
-    noMatch.hidden = shown > 0 || events.length === 0;
-    try { sessionStorage.setItem("activityFilter", value); } catch (_) {}
-  }
-  for (const c of chips) c.addEventListener("click", () => applyFilter(c.dataset.filter));
-  let saved = "all";
-  try { saved = sessionStorage.getItem("activityFilter") || "all"; } catch (_) {}
-  applyFilter(saved);
+    for (const [ts, liters] of sessions) {
+      const d = new Date(ts * 1000); d.setHours(0, 0, 0, 0);
+      const day = days.find((x) => x.date.getTime() === d.getTime());
+      if (day) { day.liters += liters; day.count += 1; }
+    }
+    const max = Math.max(...days.map((d) => d.liters), 1);
+    const total = days.reduce((a, d) => a + d.liters, 0);
+    const W = 28, GAP = 8, H = 130, LABEL = 22;
+    const width = days.length * (W + GAP) - GAP;
+    svg.setAttribute("viewBox", `0 0 ${width} ${H + LABEL}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    const dayName = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
+    const ns = "http://www.w3.org/2000/svg";
+    const defaultCaption = total
+      ? `${Math.round(total)} L in the last 14 days. Tap a bar to see that day's total.`
+      : "No water used in the last 14 days.";
+    caption.textContent = defaultCaption;
 
-  // Refresh every 30 s, but not while you're scrolled down reading
+    days.forEach((d, i) => {
+      const x = i * (W + GAP);
+      const h = d.liters ? Math.max(3, (d.liters / max) * H) : 2;
+      const bar = document.createElementNS(ns, "rect");
+      bar.setAttribute("x", x); bar.setAttribute("y", H - h);
+      bar.setAttribute("width", W); bar.setAttribute("height", h); bar.setAttribute("rx", 4);
+      bar.setAttribute("class", "bar" + (i === days.length - 1 ? " today" : ""));
+      bar.setAttribute("tabindex", "0");
+      const label = `${dayName.format(d.date)}: ${d.liters.toFixed(1)} L` +
+        (d.count ? ` in ${d.count} session${d.count === 1 ? "" : "s"}` : "");
+      bar.setAttribute("aria-label", label);
+      const select = () => {
+        svg.querySelectorAll(".selected").forEach((b) => b.classList.remove("selected"));
+        bar.classList.add("selected");
+        caption.textContent = label;
+      };
+      bar.addEventListener("click", select);
+      bar.addEventListener("focus", select);
+      svg.appendChild(bar);
+
+      const t = document.createElementNS(ns, "text");
+      t.setAttribute("x", x + W / 2); t.setAttribute("y", H + 16);
+      t.setAttribute("text-anchor", "middle");
+      t.textContent = d.date.getDate();
+      svg.appendChild(t);
+    });
+  })();
+
+  // ---- Activity filter, remembered across the auto-refresh ------------------
+  (function () {
+    const chips = document.querySelectorAll(".chip");
+    const events = [...document.querySelectorAll(".event")];
+    const noMatch = document.getElementById("no-match");
+    const more = document.getElementById("more");
+    const PAGE = 30;
+    let filter = "all", limit = PAGE;
+    function apply() {
+      let shown = 0, matching = 0;
+      for (const c of chips) c.setAttribute("aria-pressed", String(c.dataset.filter === filter));
+      for (const e of events) {
+        const match = filter === "all" || e.dataset.type === filter;
+        if (match) matching++;
+        e.hidden = !match || matching > limit;
+        if (!e.hidden) shown++;
+      }
+      noMatch.hidden = matching > 0 || events.length === 0;
+      more.hidden = matching <= limit;
+      more.textContent = `Show more (${matching - limit} older)`;
+    }
+    for (const c of chips) c.addEventListener("click", () => {
+      filter = c.dataset.filter; limit = PAGE;
+      try { sessionStorage.setItem("activityFilter", filter); } catch (_) {}
+      apply();
+    });
+    more.addEventListener("click", () => { limit += PAGE; apply(); });
+    try { filter = sessionStorage.getItem("activityFilter") || "all"; } catch (_) {}
+    apply();
+  })();
+
+  // ---- Refresh every 30 s while at the top and online ----------------------
   setInterval(() => {
-    if (document.visibilityState === "visible" && window.scrollY < 100) location.reload();
+    if (document.visibilityState === "visible" && navigator.onLine && window.scrollY < 100) location.reload();
   }, 30000);
+
+  // ---- Installable app + push notifications --------------------------------
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+  {% if push_enabled %}
+  (function () {
+    const VAPID_KEY = "{{ vapid_public_key }}";
+    const toggle = document.getElementById("push-toggle");
+    const test = document.getElementById("push-test");
+    const install = document.getElementById("install");
+    const title = document.getElementById("push-title");
+    const detail = document.getElementById("push-detail");
+    const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+    const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+    function say(heading, text) { title.innerHTML = "<b></b>"; title.firstChild.textContent = heading; detail.textContent = text; }
+    function keyBytes(base64) {
+      const pad = "=".repeat((4 - (base64.length % 4)) % 4);
+      const raw = atob((base64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+      return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    }
+    async function post(url, body) {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+      if (!r.ok) throw new Error("Request failed: " + r.status);
+      return r.json();
+    }
+
+    // Android/desktop Chrome offer an install prompt
+    let installPrompt = null;
+    window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installPrompt = e; install.hidden = false; });
+    install.addEventListener("click", async () => { if (!installPrompt) return; installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; install.hidden = true; });
+
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+      if (iOS && !standalone) {
+        say("Add to Home Screen first", "On iPhone, tap Share → Add to Home Screen, open Water Monitor from your home screen, then turn on notifications here.");
+      } else {
+        say("Notifications aren't available", "This browser doesn't support web notifications. Try Chrome on Android, or the installed app on iPhone.");
+      }
+      return;
+    }
+
+    async function refresh() {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      toggle.hidden = false;
+      if (Notification.permission === "denied") {
+        say("Notifications are blocked", "Allow notifications for this site in your browser or phone settings, then come back here.");
+        toggle.hidden = true; test.hidden = true;
+      } else if (sub) {
+        say("Notifications are on", "This phone gets a notification when water starts or stops, and if it runs for an hour.");
+        toggle.textContent = "Turn off"; toggle.classList.remove("primary");
+        test.hidden = false;
+        // Keep the server's copy in sync, e.g. after the database was reset
+        post("/api/push/subscribe", sub.toJSON()).catch(() => {});
+      } else {
+        say("Get notified on this phone", "When water starts or stops, and if it runs for an hour.");
+        toggle.textContent = "Turn on"; toggle.classList.add("primary");
+        test.hidden = true;
+      }
+    }
+
+    toggle.addEventListener("click", async () => {
+      toggle.disabled = true;
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const existing = await reg.pushManager.getSubscription();
+        if (existing) {
+          await post("/api/push/unsubscribe", { endpoint: existing.endpoint }).catch(() => {});
+          await existing.unsubscribe();
+        } else if (await Notification.requestPermission() === "granted") {
+          const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID_KEY) });
+          await post("/api/push/subscribe", sub.toJSON());
+        }
+      } catch (err) {
+        say("Couldn't change notifications", String(err.message || err));
+      } finally {
+        toggle.disabled = false;
+        refresh();
+      }
+    });
+
+    test.addEventListener("click", async () => {
+      test.disabled = true;
+      try {
+        const { sent } = await post("/api/push/test");
+        detail.textContent = sent ? `Test sent to ${sent} device${sent === 1 ? "" : "s"}.` : "No devices are subscribed yet.";
+      } catch (err) {
+        detail.textContent = "Couldn't send a test: " + (err.message || err);
+      } finally {
+        test.disabled = false;
+      }
+    });
+
+    refresh();
+  })();
+  {% endif %}
 </script>
 </body>
 </html>

@@ -41,7 +41,9 @@ def _trim_log() -> list:
     return ["LTRIM", EVENTS, 0, MAX_EVENTS - 1]
 
 
-def record_heartbeat(data: dict):
+def record_heartbeat(data: dict) -> list:
+    """Save the board's status and activity. Returns the text of any alerts
+    in its activity log, for push notifications."""
     now = time.time()
     status = {
         k: v
@@ -76,24 +78,33 @@ def record_heartbeat(data: dict):
             ]
 
     # Activity the board logged since its last delivered heartbeat
+    alerts = []
     for entry in data.get("events") or []:
         if isinstance(entry, dict):
             when = device_time(data, entry.get("at_uptime_s"), now)
-            commands.append(_log(when, str(entry.get("type", "info")), str(entry.get("text", ""))))
+            kind, text = str(entry.get("type", "info")), str(entry.get("text", ""))
+            commands.append(_log(when, kind, text))
+            if kind == "alert":
+                alerts.append(text)
 
     commands.append(_trim_log())
     pipeline(*commands)
+    return alerts
 
 
 def record_water_event(data: dict):
-    """Log a water start/stop, and save a finished session to the history."""
+    """Log a water start/stop, and save a finished session to the history.
+
+    Returns the log text, or None if this is a retry of an event already
+    recorded.
+    """
     now = time.time()
 
     event_id = data.get("event_id")
     if event_id:
         (fresh,) = pipeline(["SET", SEEN_EVENT + str(event_id), 1, "NX", "EX", SEEN_EVENT_TTL])
         if fresh is None:
-            return  # a retry of an event we already recorded
+            return None
 
     if data.get("event") == "water_started":
         start = device_time(data, data.get("start_uptime_s"), now)
@@ -102,7 +113,7 @@ def record_water_event(data: dict):
         if isinstance(lpm, (int, float)):
             text += f" · {lpm:.1f} L/min"
         pipeline(_log(start, "water", text), _trim_log())
-        return
+        return text
 
     liters = float(data.get("total_liters") or 0)
     duration = int(data.get("duration_seconds") or 0)
@@ -121,12 +132,14 @@ def record_water_event(data: dict):
         "pauses": int(data.get("pause_count") or 0),
         "avg_lpm": liters / active * 60 if active else 0,
     }
+    text = f"Water stopped · {liters:.1f} L in {format_duration(duration)}"
     pipeline(
         ["LPUSH", SESSIONS, json.dumps(session)],
         ["LTRIM", SESSIONS, 0, MAX_SESSIONS - 1],
-        _log(end, "water", f"Water stopped · {liters:.1f} L in {format_duration(duration)}"),
+        _log(end, "water", text),
         _trim_log(),
     )
+    return text
 
 
 def get_status(page: int = 1, per_page: int = 25) -> dict:
@@ -146,15 +159,27 @@ def get_status(page: int = 1, per_page: int = 25) -> dict:
     sessions = sorted((json.loads(s) for s in sessions or []), key=lambda s: s["start"], reverse=True)
     events = sorted((json.loads(e) for e in events or []), key=lambda e: e["time"], reverse=True)
 
+    # Each window is compared with the one before it, e.g. last 7 days vs
+    # the 7 days before that
     totals = []
     for label, seconds in (("24 hours", 86400), ("7 days", 7 * 86400), ("30 days", 30 * 86400)):
         recent = [s for s in sessions if s["end"] >= now - seconds]
+        before = [s for s in sessions if now - 2 * seconds <= s["end"] < now - seconds]
+        liters = sum(s["liters"] for s in recent)
+        previous = sum(s["liters"] for s in before)
         totals.append({
             "label": label,
-            "liters": sum(s["liters"] for s in recent),
+            "liters": liters,
             "count": len(recent),
             "duration": sum(s["duration"] for s in recent),
+            "previous": previous,
+            # None when there's nothing to compare with yet
+            "change": (liters - previous) / previous * 100 if previous else None,
         })
+
+    # Sessions from the last 30 days for the daily chart, which the page
+    # groups into days in the phone's own time zone
+    chart = [[round(s["start"]), round(s["liters"], 1)] for s in sessions if s["start"] >= now - 30 * 86400]
 
     pages = max(1, math.ceil(len(sessions) / per_page))
     page = min(max(page, 1), pages)
@@ -166,6 +191,9 @@ def get_status(page: int = 1, per_page: int = 25) -> dict:
         "status": json.loads(status) if status else None,
         "outages": [json.loads(o) for o in outages or []],
         "totals": totals,
+        "daily_average": totals[2]["liters"] / 30,
+        "chart": chart,
+        "last_session": sessions[0] if sessions else None,
         "sessions": sessions[(page - 1) * per_page : page * per_page],
         "session_count": len(sessions),
         "page": page,
