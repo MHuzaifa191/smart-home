@@ -60,7 +60,7 @@ ConsoleOut Console;
 // ------------------------------------------------------------
 
 // Bump this on every release so the boot message confirms the update
-const char* FW_VERSION   = "1.2.1";
+const char* FW_VERSION   = "1.2.2";
 const char* OTA_HOSTNAME = "water-monitor";  // shows as a network port in the IDE
 
 #define FLOW_PIN 4
@@ -99,7 +99,9 @@ const int STOP_LOG_EVERY_N  = 60;
 
 // --- Networking ---
 const unsigned long HTTP_TIMEOUT_MS        = 5000;
-const unsigned long WIFI_RETRY_INTERVAL_MS = 60000;
+// The core's auto-reconnect doesn't always bring the link back, so nudge it
+// ourselves. Long enough not to cut off a connect attempt in progress.
+const unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
 
 // Important messages (API + main ntfy) wait in an outbox until sent, so
 // events aren't lost during a Wi-Fi outage and the loop is never blocked
@@ -129,6 +131,8 @@ bool otaStarted       = false;
 bool telnetStarted    = false;
 unsigned long lastWiFiAttemptTime = 0;
 unsigned long wifiLostTime        = 0;
+// First disconnect reason since the last connect (set from the Wi-Fi event task)
+volatile uint8_t wifiDropReason   = 0;
 
 // Outbox
 OutMsg outbox[OUTBOX_SIZE];
@@ -450,7 +454,13 @@ void setupOTA() {
 // Wi-Fi (non-blocking; monitoring runs even while offline)
 // ------------------------------------------------------------
 
+// Later events are reconnect attempts failing, so keep only the first
+void onWiFiDisconnected(arduino_event_id_t event, arduino_event_info_t info) {
+  if (wifiDropReason == 0) wifiDropReason = info.wifi_sta_disconnected.reason;
+}
+
 void beginWiFi() {
+  WiFi.onEvent(onWiFiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -467,6 +477,8 @@ void checkWiFiConnection() {
   if (connected) {
     if (!wifiWasConnected) {
       wifiWasConnected = true;
+      uint8_t dropReason = wifiDropReason;
+      wifiDropReason = 0;
       String ip = WiFi.localIP().toString();
       Console.println("[WiFi] Connected. IP: " + ip);
 
@@ -481,7 +493,9 @@ void checkWiFiConnection() {
           "Firmware: v" + String(FW_VERSION) + "\n"
           "Reset reason: " + String(resetReasonText()));
       } else {
-        debugLog("WiFi back after " + formatDuration((now - wifiLostTime) / 1000));
+        debugLog("WiFi back after " + formatDuration((now - wifiLostTime) / 1000) +
+                 " (dropped: " + String(dropReason) + " " +
+                 WiFi.disconnectReasonName((wifi_err_reason_t)dropReason) + ")");
       }
     }
     return;
