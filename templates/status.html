@@ -105,6 +105,8 @@
     .notify { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); padding: var(--s4); }
     .notify .text { flex: 1 1 220px; }
     .notify .actions { display: flex; gap: var(--s2); flex-wrap: wrap; }
+    .notify .last-push { flex-basis: 100%; padding-top: var(--s3); border-top: 1px solid var(--line); }
+    .notify .last-push .fail { color: var(--bad); font-weight: 600; }
 
     /* Lists */
     .row { display: flex; justify-content: space-between; gap: var(--s4); padding: var(--s3) 0; border-top: 1px solid var(--line); }
@@ -240,6 +242,17 @@
       <button class="btn primary" id="push-toggle" type="button" hidden>Turn on</button>
       <button class="btn" id="push-test" type="button" hidden>Send test</button>
       <button class="btn" id="install" type="button" hidden>Install app</button>
+    </div>
+    {# What the server last sent, so a missing notification can be traced #}
+    <div class="last-push sub" data-live="last-push">
+      {% if last_push %}
+        Last sent <time data-ts="{{ last_push.time }}" data-style="relative"></time>:
+        {{ last_push.title }} ·
+        {% if last_push.sent %}accepted for {{ last_push.sent }} device{{ '' if last_push.sent == 1 else 's' }}{% else %}not delivered to any device{% endif %}
+        {% if last_push.failed %}· <span class="fail">{{ last_push.failed }} failed</span>{% endif %}
+      {% else %}
+        No notifications sent yet
+      {% endif %}
     </div>
   </div>
   {% endif %}
@@ -403,12 +416,13 @@
   }
 
   // ---- Banner when the data can't be updated ------------------------------
+  // Shown only after several attempts in a row have failed, never just
+  // because the data is old: a reopened app always starts with old data.
   let refreshing = false, failed = false;
   function updateBanner() {
     const banner = document.getElementById("stale");
     const rendered = Number(document.body.dataset.rendered);
-    // Updates normally arrive every 20 s, so older data means we can't get new data
-    if (!refreshing && (failed || Date.now() / 1000 - rendered > 75)) {
+    if (failed) {
       banner.textContent = (navigator.onLine ? "Can't reach the server." : "No connection.") +
         " Showing data from " + relative(rendered) + ".";
       banner.hidden = false;
@@ -519,13 +533,20 @@
   // sections marked data-live. Scroll position, the activity filter and the
   // selected chart bar stay as they are.
   const REFRESH_MS = 20000;
-  let lastAttempt = Date.now();
+  // A phone waking up often fails or stalls its first request, so give up on
+  // a request after 8 s and retry soon; the banner waits for the retries.
+  const TIMEOUT_MS = 8000;
+  const RETRY_MS = [2000, 5000];
+  let lastAttempt = Date.now(), failures = 0, retryTimer = null;
   async function refresh() {
     if (refreshing || document.visibilityState !== "visible") return;
     refreshing = true;
     lastAttempt = Date.now();
+    clearTimeout(retryTimer);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-      const response = await fetch(location.pathname + location.search, { cache: "no-store", credentials: "same-origin" });
+      const response = await fetch(location.pathname + location.search, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
       if (response.status === 401) { location.reload(); return; }  // signed out: show the sign-in form
       if (!response.ok) throw new Error("HTTP " + response.status);
       const html = await response.text();
@@ -535,6 +556,7 @@
         if (current) current.replaceWith(document.importNode(el, true));
       }
       document.body.dataset.rendered = fresh.body.dataset.rendered;
+      failures = 0;
       failed = false;
       render();
       // Keep the copy shown when offline up to date as well (same cache as sw.js)
@@ -544,8 +566,11 @@
           .catch(() => {});
       }
     } catch (_) {
-      failed = true;
+      failures++;
+      if (failures <= RETRY_MS.length) retryTimer = setTimeout(refresh, RETRY_MS[failures - 1]);
+      failed = failures > RETRY_MS.length;
     } finally {
+      clearTimeout(timeout);
       refreshing = false;
       updateBanner();
     }

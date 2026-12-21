@@ -144,12 +144,13 @@ def record_water_event(data: dict):
 
 def get_status(page: int = 1, per_page: int = 25) -> dict:
     now = time.time()
-    status, last_seen, outages, sessions, events = pipeline(
+    status, last_seen, outages, sessions, events, last_push = pipeline(
         ["GET", STATUS],
         ["GET", LAST_SEEN],
         ["LRANGE", OUTAGES, 0, -1],
         ["LRANGE", SESSIONS, 0, -1],
         ["LRANGE", EVENTS, 0, -1],
+        ["LINDEX", "monitor:push_log", 0],
     )
 
     last_seen = float(last_seen) if last_seen is not None else None
@@ -199,6 +200,7 @@ def get_status(page: int = 1, per_page: int = 25) -> dict:
         "page": page,
         "pages": pages,
         "events": events,
+        "last_push": json.loads(last_push) if last_push else None,
     }
 
 

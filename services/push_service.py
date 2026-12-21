@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 
 from pywebpush import WebPushException, webpush
 
@@ -8,6 +9,10 @@ from services.redis_service import pipeline
 
 # Hash of endpoint -> subscription JSON, one per phone/browser
 SUBSCRIPTIONS = "monitor:push_subscriptions"
+# The last few notifications sent and how many devices accepted them, so a
+# missing notification can be traced (shown in the app's notifications card)
+PUSH_LOG = "monitor:push_log"
+MAX_PUSH_LOG = 20
 
 
 def _field(endpoint: str) -> str:
@@ -38,7 +43,7 @@ def send_push(title: str, body: str, subject: str, tag: str = "water") -> int:
     (subscriptions,) = pipeline(["HVALS", SUBSCRIPTIONS])
     payload = json.dumps({"title": title, "body": body, "tag": tag, "url": "/status"})
 
-    sent, gone = 0, []
+    sent, failed, gone = 0, 0, []
     for raw in subscriptions or []:
         subscription = json.loads(raw)
         try:
@@ -49,6 +54,9 @@ def send_push(title: str, body: str, subject: str, tag: str = "water") -> int:
                 vapid_claims={"sub": subject},  # webpush adds to this dict, so a fresh one each time
                 ttl=6 * 3600,
                 timeout=10,
+                # Without this Android holds the message while the phone is
+                # idle, sometimes for hours. These are all time-sensitive.
+                headers={"Urgency": "high"},
             )
             sent += 1
         except WebPushException as e:
@@ -57,8 +65,17 @@ def send_push(title: str, body: str, subject: str, tag: str = "water") -> int:
             if status in (404, 410):
                 gone.append(subscription["endpoint"])
             else:
+                failed += 1
                 print(f"Push failed ({status}): {e}")
+        except Exception as e:
+            # A bad key or a network error: count it and try the next device
+            failed += 1
+            print(f"Push failed: {e!r}")
 
-    if gone:
-        pipeline(*[["HDEL", SUBSCRIPTIONS, _field(endpoint)] for endpoint in gone])
+    log = {"time": time.time(), "title": title, "body": body, "sent": sent, "failed": failed, "removed": len(gone)}
+    pipeline(
+        *[["HDEL", SUBSCRIPTIONS, _field(endpoint)] for endpoint in gone],
+        ["LPUSH", PUSH_LOG, json.dumps(log)],
+        ["LTRIM", PUSH_LOG, 0, MAX_PUSH_LOG - 1],
+    )
     return sent
